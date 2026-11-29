@@ -216,6 +216,23 @@ class ProbeWiringTest(unittest.TestCase):
         # The probe owns its capture mode and restores it.
         self.assertIn('probe_state["select_capture"] = None', body)
 
+    def test_ci_runs_probe_in_existing_connected_job(self):
+        """CI enables the probe in the one Linux connected run, not a new job."""
+        workflow = (SOURCE.parents[1] / ".github/workflows/iced-design.yml").read_text(encoding="utf-8")
+        step_name = "- name: Connected production SSH GUI acceptance (Linux)"
+        self.assertEqual(workflow.count(step_name), 1)
+        step = workflow.split(step_name, 1)[1].split("- name: Prepare preview artifact", 1)[0]
+        self.assertIn("if: runner.os == 'Linux'", step)
+        self.assertEqual(step.count("scripts/test-iced-connected-gui.py"), 1)
+        invocation = next(line for line in step.splitlines()
+                          if "scripts/test-iced-connected-gui.py" in line)
+        env = invocation.split("python3", 1)[0].split()
+        for flag in ("INSPIRUM_GUI_WORD_LINE=1", "INSPIRUM_GUI_POPULATED=1",
+                     "INSPIRUM_GUI_AUTOSTART=1", "INSPIRUM_GUI_SAVED_SSH_CONFIG=1"):
+            self.assertIn(flag, env)
+        # No second connected pass anywhere in the workflow.
+        self.assertEqual(workflow.count("python3 -B scripts/test-iced-connected-gui.py"), 1)
+
     def test_existing_probes_preserved(self):
         text = SOURCE.read_text(encoding="utf-8")
         self.assertIn("PASS drag selection", text)
