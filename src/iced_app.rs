@@ -13106,18 +13106,21 @@ enum TerminalClickKind {
     Plain,
     /// Second press of a double-click: select the word.
     Word,
-    /// First press after a word double-click in the same pane; plain, but a
-    /// quick second press on the same cell asks for the line.
+    /// First press after a word or line double-click in the same pane; plain,
+    /// but a quick second press on the same cell asks for the line.
     PlainAfterWord,
     /// Second press of a repeated double-click: the line when it hits the
-    /// word selected before (the backend checks), otherwise the word.
+    /// word selected before (the backend checks), otherwise the word. The
+    /// app does not know which; the backend remembers a fallback word (and
+    /// forgets the word after a line), so the next double-click asks again.
     Line,
 }
 
 /// Classify a left press at `cell` of terminal `id` in `pane`. Two presses on
 /// the same cell within the session-list window (400 ms) are a double-click;
-/// one after a plain press selects the word, one after a word double-click
-/// (with any pause between the two pairs) requests the line. Four presses,
+/// one after a plain press selects the word, one after a word or line
+/// double-click (with any pause between the two pairs) requests the line,
+/// which the backend grants only on the word it selected last. Four presses,
 /// not three: the third press is a plain click and clears the word.
 fn terminal_click_kind(
     previous: Option<&TerminalClick>,
@@ -13133,7 +13136,7 @@ fn terminal_click_kind(
     match previous.kind {
         TerminalClickKind::Plain if double => TerminalClickKind::Word,
         TerminalClickKind::PlainAfterWord if double => TerminalClickKind::Line,
-        TerminalClickKind::Word => TerminalClickKind::PlainAfterWord,
+        TerminalClickKind::Word | TerminalClickKind::Line => TerminalClickKind::PlainAfterWord,
         _ => TerminalClickKind::Plain,
     }
 }
@@ -15364,6 +15367,9 @@ mod tests {
         let mut state = TerminalCanvasState::default();
         let word = terminal_cell_point(5, 1);
         click_n(&mut app, &mut state, (pane, id), word, 6);
+        // The sixth press asks for the line again; after a line the backend
+        // has no remembered word, so it selects the word (see
+        // `repeated_double_click_selects_the_logical_line_of_the_same_word`).
         assert_eq!(
             selection_starts(&app, id),
             [
@@ -15372,7 +15378,7 @@ mod tests {
                 "simple",
                 "word-then-line",
                 "simple",
-                "word"
+                "word-then-line"
             ]
         );
     }
