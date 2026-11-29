@@ -181,6 +181,11 @@ class MonitoredSession(fixture.NativeSession):
             assert self.chan is not None
             self.chan.write("\x1b[?1049l")
             return
+        if line == WORD_LINE_SAME_ROW_COMMAND:
+            self.events.write(WORD_LINE_SAME_ROW_EVENT)
+            assert self.chan is not None
+            self.chan.write(word_line_same_row_bytes())
+            return
         super().handle_line(line)
 
 
@@ -818,6 +823,23 @@ WORD_LINE_WORD = "WORDPICK"
 WORD_LINE_ANCHOR = NATIVE_ECHO_PREFIX + "WLROW"
 # Allowlisted output used to end a promotion (any terminal output does).
 WORD_LINE_OUTPUT = "echo:WL_OUTPUT"
+# Probe C's output between the two pairs (Quill PR #160 finding 3). The
+# backend only promotes when the second pair hits the same word RANGE (grid
+# line + columns) at the same content generation; output that scrolls the
+# probe row changes the range, so the backend would pick a new word even
+# with generation invalidation disabled. The fixture answers this command
+# with output that adds no row: blank columns 0..1, the label, then CR (no
+# LF), so the cursor block rests on column 0, a blank cell away from the
+# label, and the label stays readable. It is not an ``echo:`` line, logs
+# only WORD_LINE_SAME_ROW_EVENT, and D's later WORD_LINE_OUTPUT row (21
+# columns from column 0) overwrites it.
+WORD_LINE_SAME_ROW_COMMAND = "wl-same-row"
+WORD_LINE_SAME_ROW_TEXT = "NATIVE_WLHOLD"
+WORD_LINE_SAME_ROW_EVENT = "WORDLINE_SAME_ROW_OUTPUT"
+WORD_LINE_SAME_ROW_INDENT = 2
+# Same grid row: OCR boxes of one rendered row agree to a pixel or two; a
+# moved row is a whole cell (about 19 px) away.
+WORD_LINE_SAME_ROW_TOLERANCE_PX = 3
 # Double-click press spacing: both presses well inside the 400 ms window
 # even when the GUI handles them late on a loaded host.
 MULTI_CLICK_DELAY_MS = 60
@@ -860,6 +882,17 @@ def word_line_click_x(pane_left: float = 0) -> int:
     return x
 
 
+def word_line_reset_click_x(pane_left: float = 0) -> int:
+    """Integer window x at the centre of column 2 (inside WORD_LINE_ANCHOR,
+    far from WORD_LINE_WORD): B's plain click on another cell ends A's
+    word -> line chain without relying on output (C owns that rule)."""
+    col = 2
+    x = round(cell_x(col, .5, pane_left))
+    if x_to_col(x, pane_left) != col:
+        raise ValueError(f"reset click x={x} leaves column {col}")
+    return x
+
+
 def word_line_anchor_region(height: int, pane_left: float = 0) -> tuple[int, int, int, int]:
     """OCR region for WORD_LINE_ANCHOR: its own columns only, any row.
 
@@ -891,6 +924,37 @@ def word_line_row_y(box, pane_left: float = 0, *, where: str = "") -> int:
             f"bounds {box}"
         )
     return (top + bottom) // 2
+
+
+def word_line_same_row_bytes() -> str:
+    """What the fixture writes for WORD_LINE_SAME_ROW_COMMAND: no newline."""
+    return " " * WORD_LINE_SAME_ROW_INDENT + WORD_LINE_SAME_ROW_TEXT + "\r"
+
+
+def word_line_same_row_region(
+    height: int, row_y: int, pane_left: float = 0,
+) -> tuple[int, int, int, int]:
+    """OCR region for WORD_LINE_SAME_ROW_TEXT: columns 0 through its last
+    column (it starts at WORD_LINE_SAME_ROW_INDENT), rows strictly below
+    the probe row centre ``row_y`` (the cursor row is below every row the
+    probe printed)."""
+    left = math.floor(cell_x(0, 0, pane_left)) - 4
+    end = WORD_LINE_SAME_ROW_INDENT + len(WORD_LINE_SAME_ROW_TEXT)
+    right = math.ceil(cell_x(end, .5, pane_left))
+    return left, row_y + 1, right, height
+
+
+def require_word_line_same_row(before_y: int, after_y: int, tag: str) -> None:
+    """Raise unless the probe row is still on the screen row it was pressed
+    on: the second pair must hit the identical grid range, so only content
+    generation can end the promotion."""
+    if abs(after_y - before_y) > WORD_LINE_SAME_ROW_TOLERANCE_PX:
+        raise RuntimeError(
+            f"word/line probe ({tag}): probe row grid row moved from y={before_y} to "
+            f"y={after_y} across the between-pairs output (tolerance "
+            f"{WORD_LINE_SAME_ROW_TOLERANCE_PX} px); a moved word range would make the "
+            f"backend select a new word whatever the content generation"
+        )
 
 
 def classify_word_line_paste(line: str) -> str:
@@ -1097,6 +1161,10 @@ async def monitored_shell(
                     events.write("SCREEN_OFF")
                     alt_screen = False
                     stdout.write("\x1b[?1049l")
+                elif line == WORD_LINE_SAME_ROW_COMMAND:
+                    # Output that adds no row (word/line probe C).
+                    stdout.write(word_line_same_row_bytes())
+                    events.write(WORD_LINE_SAME_ROW_EVENT)
                 elif line in ("\x1b[D", "\x1bOD"):
                     events.write("REMOTE_CURSOR_LEFT")
                     stdout.write("NATIVE_REMOTE_CURSOR_LEFT\r\n")
@@ -4955,10 +5023,15 @@ async def word_line_probe(
     scroll the row.
 
       A  double-click on WORDPICK                 -> WORDPICK
-      B  output; double-click, pause, double-click -> the whole logical line
-         (no newline: the paste must not run before Return)
-      C  output; double-click; output; double-click -> WORDPICK
-         (output ends the promotion; without that this is the line)
+      B  output; plain click on the anchor; double-click, pause,
+         double-click -> the whole logical line (no newline: the paste
+         must not run before Return; the plain click, not the output,
+         ends A's chain)
+      C  output; double-click; same-row output; double-click -> WORDPICK
+         (output ends the promotion; without that this is the line. The
+         between-pairs output adds no row and the row is required not to
+         move, so the word range is identical and only the content
+         generation decides)
       D  output; seed sentinel; three fast presses  -> sentinel
          (the third press is a plain click that clears the word; a
          triple-click must not select the line)
@@ -4973,6 +5046,7 @@ async def word_line_probe(
     word_col = reply_column(reply, WORD_LINE_WORD)
     click_col = word_line_click_col()
     click_x = word_line_click_x()
+    reset_x = word_line_reset_click_x()
     outputs = 0
 
     def log() -> str:
@@ -5007,6 +5081,28 @@ async def word_line_probe(
                        f"word/line probe ({tag}): {output_echo} #{outputs}",
                        timeout=22 * TIME_SCALE)
         await asyncio.sleep(.5 * TIME_SCALE)
+        return await locate_row(tag)
+
+    async def same_row_output(tag: str, row_y: int) -> int:
+        """Make the shell print output that adds no row (probe C), wait for
+        the fixture's WORD_LINE_SAME_ROW_EVENT and for the label to render,
+        and return the probe row's y located afresh (the caller requires it
+        unchanged). The content generation advances; the grid does not."""
+        before = log().splitlines().count(WORD_LINE_SAME_ROW_EVENT)
+        command("xdotool", "type", "--clearmodifiers", "--delay", "25",
+                WORD_LINE_SAME_ROW_COMMAND, env=env)
+        command("xdotool", "key", "--clearmodifiers", "Return", env=env)
+        await wait_for(
+            lambda: log().splitlines().count(WORD_LINE_SAME_ROW_EVENT) > before,
+            f"word/line probe ({tag}): {WORD_LINE_SAME_ROW_EVENT}",
+            timeout=22 * TIME_SCALE,
+        )
+        _, height = window_size(window, env)
+        path = destination / f"connected-wordline-same-row-{tag}.png"
+        await locate_rendered_label(
+            window, path, WORD_LINE_SAME_ROW_TEXT, env=env,
+            region=word_line_same_row_region(height, row_y),
+        )
         return await locate_row(tag)
 
     async def paste_round(tag: str, where: str) -> str:
@@ -5076,7 +5172,12 @@ async def word_line_probe(
     print(f"PASS word double-click: shell received {got} ({where(y)})", flush=True)
 
     # B: fresh content, then double-click the word and double-click it again.
+    # A's word is on the same grid cells; a plain click on another cell of
+    # the row ends A's chain without relying on output invalidation, so B
+    # stays green when that is disabled and only C turns red.
     y = await emit_output("b-reset")
+    multi_click(window, reset_x, y, env=env, presses=1)
+    await asyncio.sleep(WORD_LINE_PAIR_PAUSE_S * TIME_SCALE)
     multi_click(window, click_x, y, env=env)
     await asyncio.sleep(WORD_LINE_PAIR_PAUSE_S * TIME_SCALE)
     await shot("b-word")
@@ -5090,20 +5191,28 @@ async def word_line_probe(
     print(f"PASS word then line: shell received {got} after two double-clicks "
           f"{WORD_LINE_PAIR_PAUSE_S:.1f} s apart ({where(y)})", flush=True)
 
-    # C: output between the pairs ends the promotion.
+    # C: output between the pairs ends the promotion. The between-pairs
+    # output adds no row, so both pairs press the identical grid cell and
+    # the word range is unchanged (asserted): only the content generation
+    # can turn the second pair into a word selection. Output that scrolled
+    # the row would move the range and pass C with invalidation broken.
     y = await emit_output("c-reset")
     multi_click(window, click_x, y, env=env)
     await asyncio.sleep(.5 * TIME_SCALE)
     await shot("c-word")
-    y = await emit_output("c-between")
+    after = await same_row_output("c-between", y)
+    require_word_line_same_row(y, after, "C stale")
+    print(f"word/line probe (C): output between the pairs left the probe row at "
+          f"y={after} (pressed at y={y})", flush=True)
     multi_click(window, click_x, y, env=env)
     await asyncio.sleep(.5 * TIME_SCALE)
     await shot("c-after-output")
     got = await paste_round("C stale", where(y))
     require("C stale", got, "WORDLINE_PASTE_WORD_OK", where(y),
-            "output between the double-clicks ends the promotion; LINE_OK here means "
-            "a stale word was promoted")
-    print(f"PASS output ends promotion: shell received {got} ({where(y)})", flush=True)
+            "output between the double-clicks ends the promotion; the word stayed at "
+            "the same grid cells, so LINE_OK here means a stale word was promoted")
+    print(f"PASS output ends promotion: shell received {got} with the word at an "
+          f"unchanged grid range ({where(y)})", flush=True)
 
     # D: a triple-click is a word double-click plus a plain click.
     y = await emit_output("d-reset")

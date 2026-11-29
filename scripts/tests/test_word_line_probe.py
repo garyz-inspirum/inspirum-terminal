@@ -239,6 +239,173 @@ class ProbeWiringTest(unittest.TestCase):
         self.assertIn("PASS plain click clears the selection", text)
 
 
+def _probe_body() -> str:
+    text = SOURCE.read_text(encoding="utf-8")
+    start = text.index("async def word_line_probe(")
+    nxt = re.search(r"\n(?:async def|def) ", text[start + 1:])
+    return text[start:start + 1 + nxt.start()] if nxt else text[start:]
+
+
+def _probe_b_section() -> str:
+    body = _probe_body()
+    start = body.index("    # B:")
+    return body[start:body.index("    # C:", start)]
+
+
+class ProbeBIndependentOfGenerationTest(unittest.TestCase):
+    """B must stay green when output-generation invalidation is disabled
+    (the C mutation): A's word sits on the same grid cells, so B ends A's
+    chain with a plain click on another cell, not only with output."""
+
+    def test_reset_click_is_outside_the_word_and_other_cell(self):
+        reply = gui.word_line_reply()
+        start = gui.reply_column(reply, gui.WORD_LINE_WORD)
+        x = gui.word_line_reset_click_x()
+        col = gui.x_to_col(x)
+        self.assertLess(col, start - 1)  # not the word, not its space
+        self.assertNotEqual(col, gui.word_line_click_col())
+        self.assertNotEqual(reply[col], " ")
+        self.assertEqual(gui.x_to_col(gui.word_line_reset_click_x(pane_left=641), pane_left=641), col)
+
+    def test_b_plain_clicks_another_cell_before_its_pairs(self):
+        b = _probe_b_section()
+        reset = b.index("multi_click(window, reset_x, y, env=env, presses=1)")
+        self.assertLess(b.index('y = await emit_output("b-reset")'), reset)
+        self.assertLess(reset, b.index("multi_click(window, click_x, y, env=env)"))
+        self.assertIn("reset_x = word_line_reset_click_x()", _probe_body())
+
+
+def _probe_c_section() -> str:
+    body = _probe_body()
+    start = body.index("    # C:")
+    return body[start:body.index("    # D:", start)]
+
+
+class ProbeCSameGridTest(unittest.TestCase):
+    """Quill PR #160 finding 3: C must not pass because the row scrolled.
+
+    The backend grants the line only when the second pair hits the SAME word
+    range (grid line + columns) at the same content generation. Output that
+    scrolls the row changes the range, so the backend picks a new word even
+    with generation invalidation disabled: C was green for the wrong reason.
+    C now forces output that adds no row and presses both pairs at one y.
+    """
+
+    def test_c_presses_both_pairs_at_one_row(self):
+        c = _probe_c_section()
+        # The row is located once (c-reset); no later reassignment of y.
+        self.assertEqual(re.findall(r"^\s*y = ", c, re.M), ['    y = '], c)
+        self.assertIn('y = await emit_output("c-reset")', c)
+        self.assertEqual(c.count("multi_click(window, click_x, y, env=env)"), 2, c)
+
+    def test_c_output_between_pairs_cannot_scroll(self):
+        c = _probe_c_section()
+        self.assertNotIn('emit_output("c-between")', c)
+        first = c.index("multi_click(window, click_x, y, env=env)")
+        second = c.index("multi_click(window, click_x, y, env=env)", first + 1)
+        between = c[first:second]
+        self.assertIn("await same_row_output(", between)
+        self.assertIn("require_word_line_same_row(", between)
+
+    def test_same_row_output_is_server_confirmed_and_rendered(self):
+        body = _probe_body()
+        start = body.index("    async def same_row_output(")
+        fn = body[start:body.index("\n    async def ", start + 1)]
+        for needle in ("WORD_LINE_SAME_ROW_COMMAND", "WORD_LINE_SAME_ROW_EVENT",
+                       "WORD_LINE_SAME_ROW_TEXT", "locate_rendered_label(",
+                       "word_line_same_row_region(", "locate_row("):
+            self.assertIn(needle, fn)
+
+    def test_same_row_helper_accepts_same_row_only(self):
+        gui.require_word_line_same_row(161, 161, "C")
+        gui.require_word_line_same_row(161, 163, "C")  # OCR box jitter
+        for moved in (142, 180, 161 + 10):
+            with self.assertRaisesRegex(RuntimeError, "grid row moved"):
+                gui.require_word_line_same_row(161, moved, "C")
+
+    def test_same_row_bytes_add_no_line_and_keep_cursor_off_text(self):
+        data = gui.word_line_same_row_bytes()
+        self.assertNotIn("\n", data)
+        self.assertTrue(data.endswith("\r"))
+        self.assertEqual(data.rstrip("\r").count("\r"), 0)
+        text = data.rstrip("\r")
+        # Column 0 (where the cursor returns) and a gap cell are blank.
+        self.assertEqual(gui.WORD_LINE_SAME_ROW_INDENT, 2)
+        self.assertEqual(text, "  " + gui.WORD_LINE_SAME_ROW_TEXT)
+        # D's later output row overwrites the whole label from column 0.
+        self.assertGreaterEqual(len(gui.NATIVE_ECHO_PREFIX + gui.WORD_LINE_OUTPUT[5:]), len(text))
+
+    def test_same_row_names_are_distinct_and_not_commands(self):
+        self.assertFalse(gui.WORD_LINE_SAME_ROW_COMMAND.startswith("echo:"))
+        self.assertNotIn(gui.WORD_LINE_SAME_ROW_COMMAND, logged_echo_lines())
+        self.assertNotIn(gui.WORD_LINE_WORD, gui.WORD_LINE_SAME_ROW_TEXT)
+        self.assertNotIn(gui._key(gui.WORD_LINE_ANCHOR), gui._key(gui.WORD_LINE_SAME_ROW_TEXT))
+        self.assertNotIn(gui._key(gui.WORD_LINE_SAME_ROW_TEXT), gui._key(gui.word_line_reply()))
+        self.assertNotIn(gui.WORD_LINE_SAME_ROW_EVENT, gui.WORD_LINE_PASTE_MARKERS)
+
+    def test_same_row_region_is_below_the_probe_row_and_covers_label(self):
+        left, top, right, bottom = gui.word_line_same_row_region(800, 161)
+        self.assertGreater(top, 161)
+        self.assertEqual(bottom, 800)
+        self.assertLessEqual(left, gui.cell_x(0, 0))
+        end = gui.WORD_LINE_SAME_ROW_INDENT + len(gui.WORD_LINE_SAME_ROW_TEXT)
+        self.assertGreaterEqual(right, gui.cell_x(end, 0))
+
+
+class _FakeEvents:
+    def __init__(self):
+        self.lines = []
+
+    def write(self, line):
+        self.lines.append(line)
+
+
+class _FakeStdout:
+    class channel:  # noqa: N801 - mimics SSHWriter.channel
+        @staticmethod
+        def get_terminal_size():
+            return (120, 30, 0, 0)
+
+    def __init__(self):
+        self.chunks = []
+
+    def write(self, data):
+        self.chunks.append(data)
+
+
+class _FakeStdin:
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+
+    async def read(self, _n):
+        return self.chunks.pop(0) if self.chunks else ""
+
+
+@unittest.skipIf(not hasattr(gui.asyncssh, "TerminalSizeChanged"), "requires asyncssh")
+class SameRowFixtureTest(unittest.TestCase):
+    """The real monitored_shell handler: the same-row command is answered
+    with output that adds no row, and logged as a fixed marker."""
+
+    def run_shell(self, *chunks):
+        import asyncio
+        events, out = _FakeEvents(), _FakeStdout()
+        state = {"phase": None, "select_capture": None}
+        asyncio.run(gui.monitored_shell(_FakeStdin(chunks), out, None, events, state))
+        return events.lines, out.chunks
+
+    def test_same_row_command_writes_no_newline(self):
+        events, out = self.run_shell(gui.WORD_LINE_SAME_ROW_COMMAND + "\r")
+        self.assertEqual(out[0], "NATIVE_SMOKE_READY\r\n")
+        self.assertEqual(out[1:], [gui.word_line_same_row_bytes()])
+        self.assertIn(gui.WORD_LINE_SAME_ROW_EVENT, events)
+        # Only fixed markers are logged, never the typed command.
+        self.assertNotIn(gui.WORD_LINE_SAME_ROW_COMMAND, " ".join(events))
+
+    def test_ordinary_output_still_adds_a_row(self):
+        _, out = self.run_shell(gui.WORD_LINE_OUTPUT + "\r")
+        self.assertEqual(out[1:], [gui.NATIVE_ECHO_PREFIX + gui.WORD_LINE_OUTPUT[5:] + "\r\n"])
+
+
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "connected-wordline-row-b-reset.png"
 # Measured on FIXTURE (1280x800, gsb-dev run at ea75390): the probe row is
 # the cell band y 154..172, WORDPICK selected (dark-on-light) at x 161..228.
