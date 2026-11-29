@@ -15581,6 +15581,184 @@ mod tests {
         assert_eq!(text, "abcdefghij klmno");
     }
 
+    /// Visible rows of a real backend, trailing blanks trimmed.
+    #[cfg(unix)]
+    fn stale_word_screen(backend: &mut terminal_core::TerminalBackend) -> Vec<String> {
+        let snapshot = backend.display_snapshot(&terminal_core::TerminalTheme::default());
+        let mut rows = vec![vec![' '; snapshot.columns]; snapshot.rows];
+        for cell in &snapshot.cells {
+            if let Some(slot) = rows
+                .get_mut(cell.row)
+                .and_then(|row| row.get_mut(cell.column))
+            {
+                *slot = cell.character;
+            }
+        }
+        rows.into_iter()
+            .map(|row| row.into_iter().collect::<String>().trim_end().to_owned())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn stale_word_backend(
+        app: &mut App,
+        pane: pane_grid::Pane,
+    ) -> &mut terminal_core::TerminalBackend {
+        app.tabs[0]
+            .panes
+            .get_mut(pane)
+            .and_then(|pane| pane.terminal.as_mut())
+            .expect("real backend")
+    }
+
+    #[cfg(unix)]
+    fn stale_word_wait(
+        app: &mut App,
+        pane: pane_grid::Pane,
+        what: &str,
+        ready: impl Fn(&[String]) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let screen = stale_word_screen(stale_word_backend(app, pane));
+            if ready(&screen) {
+                // Let the rest of the read (trailing blanks) reach the parser.
+                std::thread::sleep(Duration::from_millis(150));
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: screen {screen:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Double-click at `point` after a pause and return the copied selection.
+    #[cfg(unix)]
+    fn stale_word_double_click(
+        app: &mut App,
+        state: &mut TerminalCanvasState,
+        target: (pane_grid::Pane, u64),
+        point: iced::Point,
+    ) -> String {
+        if app.terminal_click.is_some() {
+            age_terminal_click(app, Duration::from_secs(1));
+        }
+        click_n(app, state, target, point, 2);
+        stale_word_backend(app, target.0).selectable_content()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_word_after_output_clear_or_resize_is_not_promoted_to_its_line() {
+        // A real shell on a real PTY. The prompt sits on the bottom row; each
+        // command scrolls (or clears) the screen and prints the same prompt
+        // at the same grid cells, so only the content changed under the
+        // remembered word, not its row and columns.
+        let (mut app, pane, id) = app_with_one_terminal("stale-word");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut backend = terminal_core::TerminalBackend::new(
+            id,
+            tx,
+            terminal_core::BackendSettings {
+                shell: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    concat!(
+                        "printf 'a\\nb\\nc\\nhost:~$ '; read l; ",
+                        "printf 'out\\nhost:~$ '; read l; ",
+                        "printf '\\033[2J\\033[4;1Hhost:~$ '; sleep 30"
+                    )
+                    .into(),
+                ],
+                working_directory: None,
+            },
+        )
+        .expect("local shell backend");
+        let cell = terminal_core::Size::new(TERMINAL_CELL_WIDTH, TERMINAL_CELL_HEIGHT);
+        backend.process_command(terminal_core::BackendCommand::Resize(
+            terminal_core::Size::new(40.0 * TERMINAL_CELL_WIDTH, 4.0 * TERMINAL_CELL_HEIGHT),
+            cell,
+        ));
+        app.tabs[0].panes.get_mut(pane).expect("pane").terminal = Some(backend);
+        let mut state = TerminalCanvasState::default();
+        let target = (pane, id);
+        let host = terminal_cell_point(1, 3);
+        let prompt = "host:~$";
+
+        stale_word_wait(&mut app, pane, "first prompt", |screen| {
+            screen == ["a", "b", "c", prompt]
+        });
+        // Control: with no output, a pause between the two double-clicks is fine.
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            "host"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            prompt
+        );
+
+        // Output scrolls the screen; the new prompt's word is at the old cells.
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            "host"
+        );
+        assert!(app.command_terminal(id, terminal_core::BackendCommand::Write(b"ls\r".to_vec())));
+        stale_word_wait(&mut app, pane, "prompt after ls", |screen| {
+            screen == ["c", "host:~$ ls", "out", prompt]
+        });
+        let starts_before = selection_starts(&app, id).len();
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            "host",
+            "a double-click after output selects the word now under the pointer"
+        );
+        assert_eq!(
+            selection_starts(&app, id)[starts_before..],
+            ["simple", "word"],
+            "the app must not ask for the line of a word output replaced"
+        );
+        // That word is now the remembered one: double-clicking it again
+        // without further output selects its line.
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            prompt
+        );
+
+        // Screen clear redraws the prompt at the same cells.
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            "host"
+        );
+        assert!(app.command_terminal(id, terminal_core::BackendCommand::Write(b"x\r".to_vec())));
+        stale_word_wait(&mut app, pane, "prompt after clear", |screen| {
+            screen == ["", "", "", prompt]
+        });
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            "host",
+            "a double-click after a screen clear selects the word"
+        );
+
+        // A resize keeps the prompt at the same cells but is a new layout.
+        assert!(app.command_terminal(
+            id,
+            terminal_core::BackendCommand::Resize(
+                terminal_core::Size::new(50.0 * TERMINAL_CELL_WIDTH, 4.0 * TERMINAL_CELL_HEIGHT),
+                cell,
+            ),
+        ));
+        assert_eq!(
+            stale_word_screen(stale_word_backend(&mut app, pane))[3],
+            prompt
+        );
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            "host",
+            "a double-click after a resize selects the word"
+        );
+    }
+
     #[test]
     fn sftp_file_lists_render_in_bounded_pages() {
         let files = FilesState::new();
