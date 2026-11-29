@@ -810,6 +810,12 @@ def selection_paste_markers(log_text: str) -> list[str]:
 # line is reduced to a fixed WORDLINE_PASTE_* marker, never logged itself.
 WORD_LINE_PROBE_LINE = "echo:WLROW WORDPICK WLTAIL=Z"
 WORD_LINE_WORD = "WORDPICK"
+# The probe row's y comes from its fixed prefix, not from WORDPICK: once a
+# double-click selects the word it renders dark-on-light (inverted) and
+# light-text OCR no longer reads it, while this prefix (columns 0..16) is
+# never part of a word selection. A line selection inverts it too; the
+# region stages of locate_visible_label read selected fills as well.
+WORD_LINE_ANCHOR = NATIVE_ECHO_PREFIX + "WLROW"
 # Allowlisted output used to end a promotion (any terminal output does).
 WORD_LINE_OUTPUT = "echo:WL_OUTPUT"
 # Double-click press spacing: both presses well inside the 400 ms window
@@ -852,6 +858,39 @@ def word_line_click_x(pane_left: float = 0) -> int:
     if x_to_col(x, pane_left) != col:
         raise ValueError(f"click x={x} leaves column {col}")
     return x
+
+
+def word_line_anchor_region(height: int, pane_left: float = 0) -> tuple[int, int, int, int]:
+    """OCR region for WORD_LINE_ANCHOR: its own columns only, any row.
+
+    x runs from the pane's text inset (less 4 px) to the middle of the space
+    column after the anchor, so WORDPICK (selected or not) is never inside;
+    y spans the window because output scrolls the row.
+    """
+    reply = word_line_reply()
+    if reply_column(reply, WORD_LINE_ANCHOR) != 0:
+        raise ValueError(f"{WORD_LINE_ANCHOR!r} must start {reply!r}")
+    end = len(WORD_LINE_ANCHOR)  # the space column before WORD_LINE_WORD
+    if reply[end] != " " or reply_column(reply, WORD_LINE_WORD) != end + 1:
+        raise ValueError(f"{WORD_LINE_ANCHOR!r} must be followed by ' {WORD_LINE_WORD}'")
+    left = math.floor(cell_x(0, 0, pane_left)) - 4
+    right = math.floor(cell_x(end, .5, pane_left))
+    return left, 0, right, height
+
+
+def word_line_row_y(box, pane_left: float = 0, *, where: str = "") -> int:
+    """Centre y of the probe row from the WORD_LINE_ANCHOR box, after
+    checking the box spans the anchor's columns (0..len-1) to one cell."""
+    left, top, right, bottom = box
+    want_left = cell_x(0, 0, pane_left)
+    want_right = cell_x(len(WORD_LINE_ANCHOR), 0, pane_left)
+    if abs(left - want_left) > TERMINAL_CELL_W or abs(right - want_right) > TERMINAL_CELL_W:
+        raise RuntimeError(
+            f"word/line probe{where}: {WORD_LINE_ANCHOR!r} spans x={left}..{right}, expected "
+            f"{want_left:.1f}..{want_right:.1f} (columns 0..{len(WORD_LINE_ANCHOR) - 1}); "
+            f"bounds {box}"
+        )
+    return (top + bottom) // 2
 
 
 def classify_word_line_paste(line: str) -> str:
@@ -4945,16 +4984,16 @@ async def word_line_probe(
         return path
 
     async def locate_row(tag: str) -> int:
-        """y of the probe row, from the rendered WORDPICK box."""
+        """y of the probe row, from the rendered WORD_LINE_ANCHOR box (the
+        selected WORDPICK is inverted and unreadable to light-text OCR).
+        Clicks stay at click_x, the known WORDPICK column."""
         path = destination / f"connected-wordline-row-{tag}.png"
-        box = await locate_rendered_label(window, path, WORD_LINE_WORD, env=env)
-        expected_x = cell_x(word_col, 0)
-        if abs(box[0] - expected_x) > TERMINAL_CELL_W:
-            raise RuntimeError(
-                f"word/line probe ({tag}): {WORD_LINE_WORD!r} left edge at x={box[0]}, "
-                f"expected {expected_x:.1f} (column {word_col}); bounds {box} in {path.name}"
-            )
-        return (box[1] + box[3]) // 2
+        _, height = window_size(window, env)
+        box = await locate_rendered_label(
+            window, path, WORD_LINE_ANCHOR, env=env,
+            region=word_line_anchor_region(height),
+        )
+        return word_line_row_y(box, where=f" ({tag}) in {path.name}")
 
     async def emit_output(tag: str) -> int:
         """Make the shell print one allowlisted row and wait until it is

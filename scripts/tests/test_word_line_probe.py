@@ -1,12 +1,15 @@
 """Pure helpers behind the opt-in connected word/line double-click probe
-(INSPIRUM_GUI_WORD_LINE=1). No display, xdotool, xclip or tesseract needed."""
+(INSPIRUM_GUI_WORD_LINE=1). No display, xdotool or xclip needed; only the
+real-frame row locator tests need tesseract."""
 from __future__ import annotations
 
 import ast
 import importlib.util
 import os
 import re
+import shutil
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -217,6 +220,95 @@ class ProbeWiringTest(unittest.TestCase):
         text = SOURCE.read_text(encoding="utf-8")
         self.assertIn("PASS drag selection", text)
         self.assertIn("PASS plain click clears the selection", text)
+
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "connected-wordline-row-b-reset.png"
+# Measured on FIXTURE (1280x800, gsb-dev run at ea75390): the probe row is
+# the cell band y 154..172, WORDPICK selected (dark-on-light) at x 161..228.
+ROW_CELL = (154, 172)
+WORD_X = (161, 229)
+
+
+def _recolor_row(src: Path, dst: Path, spans, fn) -> None:
+    width, height, channels, rows = gui._read_png(src)
+    rgb = bytearray()
+    for y, row in enumerate(rows):
+        for x in range(width):
+            px = bytes(row[x * channels:x * channels + 3])
+            if ROW_CELL[0] <= y <= ROW_CELL[1] and any(a <= x < b for a, b in spans):
+                px = fn(px)
+            rgb += px
+    gui._write_png(dst, width, height, bytes(rgb))
+
+
+class AnchorGeometryTest(unittest.TestCase):
+    def test_anchor_is_the_unselected_prefix_before_the_word(self):
+        reply = gui.word_line_reply()
+        self.assertTrue(reply.startswith(gui.WORD_LINE_ANCHOR + " " + gui.WORD_LINE_WORD))
+        self.assertEqual(reply.count(gui.WORD_LINE_ANCHOR), 1)
+        self.assertNotIn(gui.WORD_LINE_WORD, gui.WORD_LINE_ANCHOR)
+        # No other probe row shares the anchor's OCR key.
+        for other in (gui.select_probe_reply(), gui.NATIVE_ECHO_PREFIX + gui.WORD_LINE_OUTPUT[5:]):
+            self.assertNotIn(gui._key(gui.WORD_LINE_ANCHOR), gui._key(other))
+
+    def test_region_covers_anchor_columns_and_never_the_word(self):
+        left, top, right, bottom = gui.word_line_anchor_region(800)
+        self.assertEqual((top, bottom), (0, 800))
+        self.assertLessEqual(left, gui.cell_x(0, 0))
+        self.assertGreaterEqual(right, gui.cell_x(len(gui.WORD_LINE_ANCHOR), 0))
+        word_col = gui.reply_column(gui.word_line_reply(), gui.WORD_LINE_WORD)
+        self.assertLess(right, gui.cell_x(word_col, 0))
+        # The click stays on the known word column, right of the region.
+        self.assertGreater(gui.word_line_click_x(), right)
+
+    def test_row_y_checks_anchor_columns(self):
+        self.assertEqual(gui.word_line_row_y((15, 159, 149, 163)), 161)
+        with self.assertRaises(RuntimeError):  # box is WORDPICK's columns
+            gui.word_line_row_y((161, 154, 228, 172))
+        with self.assertRaises(RuntimeError):  # right edge short of the anchor
+            gui.word_line_row_y((15, 159, 100, 163))
+
+
+class ProbeLocatorWiringTest(unittest.TestCase):
+    def test_locate_row_uses_anchor_not_word(self):
+        text = SOURCE.read_text(encoding="utf-8")
+        start = text.index("    async def locate_row(tag: str) -> int:")
+        body = text[start:text.index("    async def emit_output(", start)]
+        self.assertIn("WORD_LINE_ANCHOR", body)
+        self.assertIn("region=word_line_anchor_region(height)", body)
+        self.assertIn("word_line_row_y(box", body)
+        self.assertNotIn("WORD_LINE_WORD", body)
+
+
+@unittest.skipUnless(shutil.which("tesseract"), "requires tesseract")
+class RealFrameRowLocatorTest(unittest.TestCase):
+    """The gsb-dev B-reset frame: WORDPICK is selected (inverted) after A,
+    so the old WORDPICK locator missed it; the anchor must still give the row."""
+
+    def locate(self, path: Path) -> int:
+        box = gui.locate_visible_label(
+            path, gui.WORD_LINE_ANCHOR, region=gui.word_line_anchor_region(800))
+        return gui.word_line_row_y(box)
+
+    def test_selected_word_frame(self):
+        y = self.locate(FIXTURE)
+        self.assertTrue(ROW_CELL[0] <= y <= ROW_CELL[1], y)
+
+    def test_whole_line_selected(self):
+        # After B the whole line is selected; the anchor is inverted too.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "line-selected.png"
+            _recolor_row(FIXTURE, path, ((10, WORD_X[0]), (WORD_X[1], 304)),
+                         lambda px: bytes(240 - v for v in px))
+            y = self.locate(path)
+        self.assertTrue(ROW_CELL[0] <= y <= ROW_CELL[1], y)
+
+    def test_painted_out_row_is_a_miss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "no-row.png"
+            _recolor_row(FIXTURE, path, ((0, 1280),), lambda px: bytes((24, 24, 24)))
+            with self.assertRaises(RuntimeError):
+                self.locate(path)
 
 
 if __name__ == "__main__":
