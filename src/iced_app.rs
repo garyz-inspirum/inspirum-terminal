@@ -15557,6 +15557,49 @@ mod tests {
     }
 
     #[test]
+    fn a_one_glyph_drag_released_inside_its_cell_is_not_half_of_a_double_click() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line-glyph-drag");
+        let mut state = TerminalCanvasState::default();
+        let empty = terminal_core::TerminalMode::empty();
+        let press = terminal_cell_point(5, 1);
+        let nudged = |dx: f32| iced::Point::new(press.x + dx, press.y);
+        let text_x = |point: iced::Point| point.x - TERMINAL_TEXT_INSET.x;
+        assert_eq!(
+            app.terminal_cell_at(pane, text_x(nudged(3.0)), press.y),
+            app.terminal_cell_at(pane, text_x(press), press.y),
+            "the 3 px release must stay in the pressed cell"
+        );
+        // Intra-cell moves are coalesced by the canvas, so the release is
+        // the update that carries the 3 px: the backend selects the glyph
+        // (`SINGLE_GLYPH_DRAG_THRESHOLD_PX`), and the next quick press on
+        // that cell is a plain click, not a word.
+        let glyph_drag = [
+            (mouse::Event::ButtonPressed(mouse::Button::Left), press),
+            (
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+                nudged(3.0),
+            ),
+        ];
+        drive_terminal_canvas(&mut app, &mut state, (pane, id), empty, &glyph_drag);
+        click_n(&mut app, &mut state, (pane, id), press, 1);
+        // Jitter under the threshold selects nothing and still double-clicks.
+        age_terminal_click(&mut app, Duration::from_millis(450));
+        let jitter = [
+            (mouse::Event::ButtonPressed(mouse::Button::Left), press),
+            (
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+                nudged(2.5),
+            ),
+        ];
+        drive_terminal_canvas(&mut app, &mut state, (pane, id), empty, &jitter);
+        click_n(&mut app, &mut state, (pane, id), press, 1);
+        assert_eq!(
+            selection_starts(&app, id),
+            ["simple", "simple", "simple", "word"]
+        );
+    }
+
+    #[test]
     fn remote_mouse_mode_and_other_panes_end_the_word_line_sequence() {
         let (mut app, pane, id) = app_with_one_terminal("word-line-remote");
         let mut state = TerminalCanvasState::default();
