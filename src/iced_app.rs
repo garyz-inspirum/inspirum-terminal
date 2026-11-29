@@ -16444,6 +16444,11 @@ mod tests {
             error: None,
         });
         assert!(app.active_editor_is_visible());
+        // The editor owns the keyboard because the user clicked into it,
+        // not because a draft exists; the terminal pane stays the tab's
+        // last active pane.
+        let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+        click_remote_editor(&mut app);
         assert_eq!(app.focused_terminal_id(), Some(id));
         app.clipboard_read_log.clear();
         app.pty_write_log.clear();
@@ -16513,6 +16518,8 @@ mod tests {
             error: None,
         });
         assert!(app.active_editor_is_visible());
+        let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+        click_remote_editor(&mut app);
 
         let _ = app.update(Message::SelectTab(1));
         assert_eq!(app.focused_terminal_id(), Some(id_b));
@@ -16543,9 +16550,14 @@ mod tests {
             );
         }
 
-        // Back in A the draft still owns the keyboard.
+        // Back in A the tab switch rebuilt the editor widget without focus,
+        // so A's terminal owns Alt+V until the editor is clicked again.
         let _ = app.update(Message::SelectTab(0));
         app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        app.clipboard_read_log.clear();
+        let _ = app.update(ignored_textless_chord("v", M::ALT));
+        assert_eq!(app.clipboard_read_log, vec![id_a]);
+        click_remote_editor(&mut app);
         app.clipboard_read_log.clear();
         let _ = app.update(ignored_textless_chord("v", M::ALT));
         assert!(app.clipboard_read_log.is_empty());
@@ -16555,6 +16567,183 @@ mod tests {
         assert_eq!(editor.session_key, session_key_a);
         assert_eq!(editor.content.text(), "draft in A\n");
         assert!(editor.dirty);
+    }
+
+    /// A left click inside the remote editor as the widget publishes it:
+    /// `text_editor` takes focus and emits `Action::Click`.
+    #[cfg(unix)]
+    fn click_remote_editor(app: &mut App) {
+        assert!(
+            app.docks.is_visible(dock::Panel::Filer),
+            "the remote editor is only clickable inside a visible Filer"
+        );
+        let _ = app.update(Message::RemoteEditorAction(text_editor::Action::Click(
+            iced::Point::ORIGIN,
+        )));
+    }
+
+    /// A left click on the active tab's focused terminal pane, as the
+    /// terminal canvas publishes it.
+    #[cfg(unix)]
+    fn click_active_terminal(app: &mut App, id: u64) {
+        let pane = app.tabs[app.active].focus;
+        let _ = app.update(Message::TerminalSelectStart(pane, id, 4.0, 4.0));
+    }
+
+    /// Escape unfocuses `text_editor` without capturing the key, so it
+    /// reaches `update` as an Ignored event; the editor no longer owns the
+    /// keyboard and Alt+V acts on the terminal again.
+    #[cfg(unix)]
+    #[test]
+    fn ignored_escape_releases_remote_editor_clipboard_chords() {
+        let (mut app, id) = app_with_live_local_terminal("remote-editor-escape");
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        let session_key = session_profile_key(&app.tabs[app.active].profile);
+        let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+            "/etc/motd",
+            "remote text\n",
+        ))));
+        app.remote_editor = Some(RemoteEditorState {
+            id: 1,
+            session: app.tabs[app.active].profile.clone(),
+            session_key,
+            remote: "/etc/motd".into(),
+            handle,
+            content: text_editor::Content::with_text("draft\n"),
+            saving: false,
+            dirty: true,
+            conflict: false,
+            discard_confirm: false,
+            error: None,
+        });
+        let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+        click_remote_editor(&mut app);
+        let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+        assert!(app.clipboard_read_log.is_empty());
+
+        let escape = route_runtime_event(
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }),
+            event::Status::Ignored,
+            iced::window::Id::unique(),
+        )
+        .expect("an ignored Escape reaches update");
+        let _ = app.update(escape);
+        let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+        assert_eq!(app.clipboard_read_log, vec![id]);
+        let editor = app.remote_editor.as_ref().expect("draft stays open");
+        assert_eq!(editor.content.text(), "draft\n");
+    }
+
+    /// Same session: a textless clipboard chord the focused remote editor
+    /// ignored starts no read, but after a click on that session's terminal
+    /// every platform's chord acts on the terminal again, with the draft
+    /// untouched, whether the Filer stays visible or was closed (DockClose
+    /// keeps the draft). Clicking back into the editor re-owns the keyboard.
+    #[cfg(unix)]
+    #[test]
+    fn terminal_click_takes_clipboard_chords_back_from_same_session_remote_editor() {
+        use keyboard::Modifiers as M;
+        let chords = [
+            (ShortcutPlatform::Windows, M::ALT),
+            (ShortcutPlatform::Windows, M::CTRL | M::SHIFT),
+            (ShortcutPlatform::Linux, M::CTRL | M::SHIFT),
+            (ShortcutPlatform::MacOs, M::LOGO),
+        ];
+        for close_filer in [false, true] {
+            let (mut app, id) = app_with_live_local_terminal(&format!(
+                "remote-editor-terminal-click-{close_filer}"
+            ));
+            let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+            assert!(app.docks.is_visible(dock::Panel::Filer));
+            let session_key = session_profile_key(&app.tabs[app.active].profile);
+            let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+                "/etc/motd",
+                "remote text\n",
+            ))));
+            app.remote_editor = Some(RemoteEditorState {
+                id: 1,
+                session: app.tabs[app.active].profile.clone(),
+                session_key: session_key.clone(),
+                remote: "/etc/motd".into(),
+                handle,
+                content: text_editor::Content::with_text("draft in A\n"),
+                saving: false,
+                dirty: true,
+                conflict: false,
+                discard_confirm: false,
+                error: None,
+            });
+            click_remote_editor(&mut app);
+            assert_eq!(app.focused_terminal_id(), Some(id));
+
+            // Control: the focused editor keeps every textless chord.
+            for (platform, modifiers) in chords {
+                app.fake_shortcut_platform = Some(platform);
+                app.clipboard_read_log.clear();
+                app.status = "before".into();
+                let _ = app.update(ignored_textless_chord("v", modifiers));
+                let _ = app.update(ignored_textless_chord("c", modifiers));
+                assert!(
+                    app.clipboard_read_log.is_empty(),
+                    "close_filer={close_filer} {platform:?} {modifiers:?}: focused editor owns V"
+                );
+                assert_eq!(app.status, "before", "{platform:?} {modifiers:?}: C");
+            }
+
+            if close_filer {
+                let _ = app.update(Message::DockClose(dock::Panel::Filer));
+                assert!(!app.docks.is_visible(dock::Panel::Filer));
+                assert!(app.remote_editor.is_some(), "DockClose keeps the draft");
+            }
+            click_active_terminal(&mut app, id);
+
+            for (platform, modifiers) in chords {
+                app.fake_shortcut_platform = Some(platform);
+                app.clipboard_read_log.clear();
+                app.pty_write_log.clear();
+                let _ = app.update(ignored_textless_chord("v", modifiers));
+                assert_eq!(
+                    app.clipboard_read_log,
+                    vec![id],
+                    "close_filer={close_filer} {platform:?} {modifiers:?}+V after a terminal \
+                     click must read the clipboard once for A"
+                );
+                assert!(app.pty_write_log.is_empty(), "log={:?}", app.pty_write_log);
+                app.status = "before".into();
+                let _ = app.update(ignored_textless_chord("c", modifiers));
+                assert_eq!(
+                    app.status, "No terminal text is selected.",
+                    "close_filer={close_filer} {platform:?} {modifiers:?}+C must reach A's copy"
+                );
+            }
+
+            // Clicking back into the editor (reopening the Filer first when
+            // it was closed) hands the chords back to it.
+            if close_filer {
+                let _ = app.update(Message::DockToggle(dock::Panel::Filer));
+            }
+            click_remote_editor(&mut app);
+            app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+            app.clipboard_read_log.clear();
+            let _ = app.update(ignored_textless_chord("v", M::ALT));
+            assert!(
+                app.clipboard_read_log.is_empty(),
+                "close_filer={close_filer}: editor clicked again owns Alt+V"
+            );
+
+            let editor = app.remote_editor.as_ref().expect("draft stays open");
+            assert_eq!(editor.session_key, session_key);
+            assert_eq!(editor.content.text(), "draft in A\n");
+            assert!(editor.dirty);
+        }
     }
 
     #[test]
