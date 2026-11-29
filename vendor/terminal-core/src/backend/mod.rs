@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::cmp::min;
 use std::io::Result;
 use std::ops::{Index, RangeInclusive};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -238,7 +238,9 @@ pub struct TerminalBackend {
     /// Word range of the last double-click (`SelectStart(Semantic)`), kept
     /// across later plain presses so `SelectWordThenLine` can tell whether
     /// it lands on the same word. Consumed by `SelectWordThenLine`.
-    last_word: Option<SelectionRange>,
+    last_word: Option<RememberedWord>,
+    /// See `content_generation`; shared with the PTY thread's `EventProxy`.
+    content_generation: Arc<AtomicU64>,
     subscription_shutdown: Arc<AtomicBool>,
     subscription_thread: Option<JoinHandle<()>>,
 }
@@ -343,7 +345,11 @@ impl TerminalBackend {
         let terminal_size = TerminalSize::default();
         let pty = tty::new(&pty_config, terminal_size.into(), id)?;
         let (event_sender, event_receiver) = mpsc::channel();
-        let event_proxy = EventProxy(event_sender);
+        let content_generation = Arc::new(AtomicU64::new(0));
+        let event_proxy = EventProxy {
+            sender: event_sender,
+            content_generation: content_generation.clone(),
+        };
         let mut term = Term::new(config, &terminal_size, event_proxy.clone());
         let initial_content = RenderableContent {
             grid: term.grid().clone(),
@@ -391,6 +397,7 @@ impl TerminalBackend {
             last_content: initial_content,
             selection_anchor: None,
             last_word: None,
+            content_generation,
             subscription_shutdown,
             subscription_thread: Some(subscription_thread),
         })
@@ -414,10 +421,12 @@ impl TerminalBackend {
                 self.start_selection(&mut term, selection_type, x, y);
             }
             BackendCommand::SelectWordThenLine(x, y) => {
+                let generation = self.content_generation();
                 select_word_then_line(
                     &mut term,
                     &mut self.selection_anchor,
                     &mut self.last_word,
+                    generation,
                     &self.size,
                     x,
                     y,
@@ -456,6 +465,15 @@ impl TerminalBackend {
         let line = min(line, terminal_size.num_lines as usize - 1);
 
         viewport_to_point(display_offset, Point::new(line, col))
+    }
+
+    /// Changes whenever the screen content may have changed under a
+    /// remembered position: PTY output was parsed (counted on alacritty's
+    /// `Wakeup`, which the PTY thread sends while it still holds the term
+    /// lock) or the grid was resized. A word remembered at one generation is
+    /// not promoted to its line at another, even at the same cells.
+    pub fn content_generation(&self) -> u64 {
+        self.content_generation.load(Ordering::Acquire)
     }
 
     pub fn selectable_content(&self) -> String {
@@ -757,7 +775,8 @@ impl TerminalBackend {
             x,
             y,
         );
-        remember_word(terminal, &mut self.last_word, selection_type);
+        let generation = self.content_generation();
+        remember_word(terminal, &mut self.last_word, generation, selection_type);
     }
 
     fn update_selection(&mut self, terminal: &mut Term<EventProxy>, x: f32, y: f32) {
@@ -770,6 +789,11 @@ impl TerminalBackend {
         }
 
         if let Some(size) = TerminalSize::for_layout(layout_size, font_size) {
+            if (size.num_cols, size.num_lines, size.cell_size)
+                != (self.size.num_cols, self.size.num_lines, self.size.cell_size)
+            {
+                self.content_generation.fetch_add(1, Ordering::AcqRel);
+            }
             self.size = size;
 
             self.notifier.on_resize(self.size.into());
@@ -915,11 +939,17 @@ impl Drop for TerminalBackend {
 }
 
 #[derive(Clone)]
-pub struct EventProxy(mpsc::Sender<Event>);
+pub struct EventProxy {
+    sender: mpsc::Sender<Event>,
+    content_generation: Arc<AtomicU64>,
+}
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
-        let _ = self.0.send(event.clone());
+        if let Event::Wakeup = event {
+            self.content_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        let _ = self.sender.send(event.clone());
     }
 }
 
@@ -1047,33 +1077,45 @@ fn start_drag_selection<T>(
     }
 }
 
+/// The word a double-click selected and the `content_generation` it saw.
+#[derive(Debug, Clone, PartialEq)]
+struct RememberedWord {
+    range: SelectionRange,
+    generation: u64,
+}
+
 /// A double-click records the word it selected for `select_word_then_line`.
 fn remember_word<T>(
     terminal: &Term<T>,
-    last_word: &mut Option<SelectionRange>,
+    last_word: &mut Option<RememberedWord>,
+    generation: u64,
     selection_type: SelectionType,
 ) {
     if selection_type == SelectionType::Semantic {
         *last_word = terminal
             .selection
             .as_ref()
-            .and_then(|selection| selection.to_range(terminal));
+            .and_then(|selection| selection.to_range(terminal))
+            .map(|range| RememberedWord { range, generation });
     }
 }
 
 /// Second double-click of a word: the logical line when (x, y) hits the same
-/// word range the previous double-click selected, otherwise a new word.
+/// word range the previous double-click selected and the content has not
+/// changed since (`generation`), otherwise a new word.
 fn select_word_then_line<T>(
     terminal: &mut Term<T>,
     anchor: &mut Option<DragAnchor>,
-    last_word: &mut Option<SelectionRange>,
+    last_word: &mut Option<RememberedWord>,
+    generation: u64,
     size: &TerminalSize,
     x: f32,
     y: f32,
 ) {
     let point = TerminalBackend::selection_point(x, y, size, terminal.grid().display_offset());
-    let word =
-        Selection::new(SelectionType::Semantic, point, selection_side(size, x)).to_range(terminal);
+    let word = Selection::new(SelectionType::Semantic, point, selection_side(size, x))
+        .to_range(terminal)
+        .map(|range| RememberedWord { range, generation });
     let same_word = word.is_some() && last_word.take() == word;
     let selection_type = if same_word {
         SelectionType::Lines
@@ -1081,7 +1123,7 @@ fn select_word_then_line<T>(
         SelectionType::Semantic
     };
     start_drag_selection(terminal, anchor, size, selection_type, x, y);
-    remember_word(terminal, last_word, selection_type);
+    remember_word(terminal, last_word, generation, selection_type);
 }
 
 /// Copied text of the current selection. A line selection drops the newline
@@ -1296,11 +1338,11 @@ pub fn probe_click_selection(size: &TerminalSize, lines: &[&str], clicks: &[Clic
                     x,
                     y,
                 );
-                remember_word(&terminal, &mut last_word, SelectionType::Semantic);
+                remember_word(&terminal, &mut last_word, 0, SelectionType::Semantic);
                 (x, y)
             }
             ClickProbe::WordThenLine(x, y) => {
-                select_word_then_line(&mut terminal, &mut anchor, &mut last_word, size, x, y);
+                select_word_then_line(&mut terminal, &mut anchor, &mut last_word, 0, size, x, y);
                 (x, y)
             }
         };

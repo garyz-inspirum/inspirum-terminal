@@ -23,9 +23,10 @@ has mouse reporting on, presses go to it instead; hold Shift to select locally.
   length. The third press is an ordinary click, so the word highlight clears briefly before
   the fourth press selects the line. A triple-click therefore does not select the line.
 - The second double-click selects the line only when it lands on the word the first one
-  selected, at the same position. On another word it selects that word; when new output
-  has moved the word, it selects whatever word is now under the pointer. Double-clicking
-  that word again selects its line.
+  selected, at the same position, with no terminal output and no resize in between. On
+  another word it selects that word; after output (a command scrolling the screen, a
+  clear) or a resize it selects whatever word is now under the pointer, even when the same
+  text was redrawn at the same cells. Double-clicking that word again selects its line.
 - A copied line has no trailing newline, so pasting it does not press Enter.
 - A drag, a slow or moved press, a click in another pane or a click sent to a remote
   application in mouse mode ends the sequence; the next double-click selects a word again.

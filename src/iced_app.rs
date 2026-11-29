@@ -5547,6 +5547,17 @@ impl App {
             .is_some_and(|pane| pane.id == id && !pane.exited)
     }
 
+    /// The backend's `content_generation` for terminal `id`; `None` while
+    /// the pane has no backend.
+    fn terminal_content_generation(&self, id: u64) -> Option<u64> {
+        self.tabs
+            .iter()
+            .flat_map(|tab| tab.panes.iter())
+            .find(|(_, pane)| pane.id == id)
+            .and_then(|(_, pane)| pane.terminal.as_ref())
+            .map(terminal_core::TerminalBackend::content_generation)
+    }
+
     /// Grid cell of text-area pixel (x, y) in the active tab's `pane_id`.
     fn terminal_cell_at(&self, pane_id: pane_grid::Pane, x: f32, y: f32) -> (i32, i32) {
         let (width, height) = self
@@ -8311,12 +8322,20 @@ impl App {
                 }
                 let now = Instant::now();
                 let cell = self.terminal_cell_at(pane_id, x, y);
-                let kind =
-                    terminal_click_kind(self.terminal_click.as_ref(), pane_id, id, cell, now);
+                let generation = self.terminal_content_generation(id);
+                let kind = terminal_click_kind(
+                    self.terminal_click.as_ref(),
+                    pane_id,
+                    id,
+                    cell,
+                    generation,
+                    now,
+                );
                 self.terminal_click = Some(TerminalClick {
                     pane: pane_id,
                     id,
                     cell,
+                    generation,
                     at: now,
                     kind,
                 });
@@ -13096,6 +13115,9 @@ struct TerminalClick {
     pane: pane_grid::Pane,
     id: u64,
     cell: (i32, i32),
+    /// Backend `content_generation` at the press. Output or a resize since
+    /// a word double-click ends its promotion to the line.
+    generation: Option<u64>,
     at: Instant,
     kind: TerminalClickKind,
 }
@@ -13122,21 +13144,29 @@ enum TerminalClickKind {
 /// double-click (with any pause between the two pairs) requests the line,
 /// which the backend grants only on the word it selected last. Four presses,
 /// not three: the third press is a plain click and clears the word.
+/// Output or a resize since the previous press (`generation` differs) ends
+/// the promotion: the word under the pointer may not be the one selected,
+/// so the pair is a plain word double-click again.
 fn terminal_click_kind(
     previous: Option<&TerminalClick>,
     pane: pane_grid::Pane,
     id: u64,
     cell: (i32, i32),
+    generation: Option<u64>,
     now: Instant,
 ) -> TerminalClickKind {
     let Some(previous) = previous.filter(|click| click.pane == pane && click.id == id) else {
         return TerminalClickKind::Plain;
     };
     let double = previous.cell == cell && session_double_click(previous.at, now);
+    let same_content = previous.generation == generation;
     match previous.kind {
         TerminalClickKind::Plain if double => TerminalClickKind::Word,
-        TerminalClickKind::PlainAfterWord if double => TerminalClickKind::Line,
-        TerminalClickKind::Word | TerminalClickKind::Line => TerminalClickKind::PlainAfterWord,
+        TerminalClickKind::PlainAfterWord if double && same_content => TerminalClickKind::Line,
+        TerminalClickKind::PlainAfterWord if double => TerminalClickKind::Word,
+        TerminalClickKind::Word | TerminalClickKind::Line if same_content => {
+            TerminalClickKind::PlainAfterWord
+        }
         _ => TerminalClickKind::Plain,
     }
 }
@@ -15757,6 +15787,77 @@ mod tests {
             "host",
             "a double-click after a resize selects the word"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_word_in_the_backend_alone_is_not_promoted_after_output_or_resize() {
+        // The backend's own check, without the app's press classification:
+        // a `SelectWordThenLine` after output or a resize must select the
+        // word, even though the remembered range is at the same cells.
+        let (mut app, pane, id) = app_with_one_terminal("stale-word-backend");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut backend = terminal_core::TerminalBackend::new(
+            id,
+            tx,
+            terminal_core::BackendSettings {
+                shell: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "printf 'a\\nb\\nc\\nhost:~$ '; read l; printf 'out\\nhost:~$ '; sleep 30"
+                        .into(),
+                ],
+                working_directory: None,
+            },
+        )
+        .expect("local shell backend");
+        let cell = terminal_core::Size::new(TERMINAL_CELL_WIDTH, TERMINAL_CELL_HEIGHT);
+        let grid = |columns: f32| {
+            terminal_core::Size::new(columns * TERMINAL_CELL_WIDTH, 4.0 * TERMINAL_CELL_HEIGHT)
+        };
+        backend.process_command(terminal_core::BackendCommand::Resize(grid(40.0), cell));
+        app.tabs[0].panes.get_mut(pane).expect("pane").terminal = Some(backend);
+        let (x, y) = (1.4 * TERMINAL_CELL_WIDTH, 3.5 * TERMINAL_CELL_HEIGHT);
+        let repeat = |app: &mut App, first: bool| {
+            use terminal_core::BackendCommand::{SelectStart, SelectUpdate, SelectWordThenLine};
+            use terminal_core::SelectionType;
+            let backend = stale_word_backend(app, pane);
+            let commands = if first {
+                vec![SelectStart(SelectionType::Semantic, x, y)]
+            } else {
+                vec![
+                    SelectStart(SelectionType::Simple, x, y),
+                    SelectWordThenLine(x, y),
+                ]
+            };
+            for command in commands {
+                backend.process_command(command);
+                backend.process_command(SelectUpdate(x, y));
+            }
+            backend.selectable_content()
+        };
+        let prompt = "host:~$";
+        stale_word_wait(&mut app, pane, "first prompt", |screen| {
+            screen == ["a", "b", "c", prompt]
+        });
+        // Control: no output in between, the line.
+        assert_eq!(repeat(&mut app, true), "host");
+        assert_eq!(repeat(&mut app, false), prompt);
+
+        assert_eq!(repeat(&mut app, true), "host");
+        stale_word_backend(&mut app, pane)
+            .process_command(terminal_core::BackendCommand::Write(b"ls\r".to_vec()));
+        stale_word_wait(&mut app, pane, "prompt after ls", |screen| {
+            screen == ["c", "host:~$ ls", "out", prompt]
+        });
+        assert_eq!(repeat(&mut app, false), "host", "after output");
+        // The fallback word is remembered at the new content: its line.
+        assert_eq!(repeat(&mut app, false), prompt);
+
+        assert_eq!(repeat(&mut app, true), "host");
+        stale_word_backend(&mut app, pane)
+            .process_command(terminal_core::BackendCommand::Resize(grid(50.0), cell));
+        assert_eq!(repeat(&mut app, false), "host", "after a resize");
     }
 
     #[test]
