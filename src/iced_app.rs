@@ -8991,12 +8991,13 @@ impl App {
                 // their text_editors capture the chords they bind or type,
                 // but have no Alt+V binding and ignore a key without text, so
                 // a chord can arrive here while either owns the keyboard. The
-                // open remote editor owns it as for IME text and Find (see
-                // `TerminalImeCommit`, `find_chord_route`). Drop the chord
+                // remote editor owns it only while it is shown for the active
+                // session; another session's draft stays open but hidden and
+                // must not block that session's terminal. Drop an owned chord
                 // rather than act on the terminal. A claimed chord never falls
                 // through to PTY bytes. Paste still goes through RequestPaste
                 // and its multiline/NUL guard.
-                let keyboard_owned = self.sender_focused || self.remote_editor.is_some();
+                let keyboard_owned = self.sender_focused || self.active_editor_is_visible();
                 match terminal_clipboard_chord(&key, modifiers, self.shortcut_platform()) {
                     Some(_) if keyboard_owned => return Task::none(),
                     Some(TerminalClipboardChord::Copy) => {
