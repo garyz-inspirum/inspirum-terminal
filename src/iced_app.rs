@@ -16463,6 +16463,98 @@ mod tests {
         assert!(!editor.dirty);
     }
 
+    /// Session A keeps a remote-file draft open while session B's terminal
+    /// has focus. A's hidden editor does not own B's keyboard: every
+    /// platform's clipboard chord must act on B, and only A stays guarded.
+    #[cfg(unix)]
+    #[test]
+    fn remote_editor_of_other_session_leaves_clipboard_chords_to_focused_terminal() {
+        let (mut app, id_a) = app_with_live_local_terminal("remote-editor-other-session");
+        let profile_b = Session {
+            name: "session-b".into(),
+            ..Session::default()
+        };
+        let mut pane_b = app.new_terminal_pane(profile_b.clone());
+        let id_b = pane_b.id;
+        pane_b.terminal = Some(
+            terminal_core::TerminalBackend::new_with_event_sink(
+                id_b,
+                terminal_core::BackendSettings {
+                    shell: "/bin/sh".into(),
+                    args: vec!["-c".into(), "sleep 30".into()],
+                    working_directory: None,
+                },
+                Arc::new(|_, _| {}),
+            )
+            .expect("local PTY for session B"),
+        );
+        app.tabs.push(Workspace::new(profile_b, pane_b));
+        let _ = app.update(Message::SelectTab(0));
+        assert_eq!(app.focused_terminal_id(), Some(id_a));
+
+        let session_key_a = session_profile_key(&app.tabs[0].profile);
+        let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+            "/etc/motd",
+            "remote text\n",
+        ))));
+        app.remote_editor = Some(RemoteEditorState {
+            id: 1,
+            session: app.tabs[0].profile.clone(),
+            session_key: session_key_a.clone(),
+            remote: "/etc/motd".into(),
+            handle,
+            content: text_editor::Content::with_text("draft in A\n"),
+            saving: false,
+            dirty: true,
+            conflict: false,
+            discard_confirm: false,
+            error: None,
+        });
+        assert!(app.active_editor_is_visible());
+
+        let _ = app.update(Message::SelectTab(1));
+        assert_eq!(app.focused_terminal_id(), Some(id_b));
+        assert!(!app.active_editor_is_visible());
+
+        use keyboard::Modifiers as M;
+        for (platform, modifiers) in [
+            (ShortcutPlatform::Windows, M::ALT),
+            (ShortcutPlatform::Windows, M::CTRL | M::SHIFT),
+            (ShortcutPlatform::Linux, M::CTRL | M::SHIFT),
+            (ShortcutPlatform::MacOs, M::LOGO),
+        ] {
+            app.fake_shortcut_platform = Some(platform);
+            app.clipboard_read_log.clear();
+            app.pty_write_log.clear();
+            let _ = app.update(ignored_textless_chord("v", modifiers));
+            assert_eq!(
+                app.clipboard_read_log,
+                vec![id_b],
+                "{platform:?} {modifiers:?}+V in B must read the clipboard once for B"
+            );
+            assert!(app.pty_write_log.is_empty(), "log={:?}", app.pty_write_log);
+            app.status = "before".into();
+            let _ = app.update(ignored_textless_chord("c", modifiers));
+            assert_eq!(
+                app.status, "No terminal text is selected.",
+                "{platform:?} {modifiers:?}+C in B must reach B's copy"
+            );
+        }
+
+        // Back in A the draft still owns the keyboard.
+        let _ = app.update(Message::SelectTab(0));
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        app.clipboard_read_log.clear();
+        let _ = app.update(ignored_textless_chord("v", M::ALT));
+        assert!(app.clipboard_read_log.is_empty());
+        assert!(app.pty_write_log.is_empty(), "log={:?}", app.pty_write_log);
+
+        let editor = app.remote_editor.as_ref().expect("A's draft stays open");
+        assert_eq!(editor.session_key, session_key_a);
+        assert_eq!(editor.content.text(), "draft in A\n");
+        assert!(editor.dirty);
+    }
+
     #[test]
     fn menu_blocks_terminal_ime_cursor_updates() {
         let path = std::env::temp_dir().join(format!(
