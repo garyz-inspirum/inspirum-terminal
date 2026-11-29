@@ -59,6 +59,10 @@ const TERMINAL_ACCENT: Color = Color::from_rgb8(123, 176, 255);
 /// Stable widget id for the Find strip input. Opening the strip focuses it.
 const FIND_INPUT_ID: &str = "find-query";
 
+/// Stable widget id for the remote-file editor, so a click probe can ask
+/// whether it really holds keyboard focus.
+const REMOTE_EDITOR_ID: &str = "remote-file-editor";
+
 // Chrome colour lookups against the current WindTerm theme palette.
 fn fg() -> Color {
     theme::palette().text
@@ -604,6 +608,14 @@ pub fn run(profiles_path: PathBuf, ssh_config: Option<PathBuf>) -> iced::Result 
                 iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
                     iced::mouse::Button::Left,
                 )) => Some(Message::FindFocusProbe),
+                _ => None,
+            }),
+            // Same ordering for the remote editor: a click elsewhere (a Filer
+            // button, the menu bar) unfocuses it without an editor action.
+            event::listen_with(|event, _, _| match event {
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                    iced::mouse::Button::Left,
+                )) => Some(Message::RemoteEditorFocusProbe),
                 _ => None,
             }),
             iced::window::resize_events().map(|(_, size)| Message::WindowResized(size)),
@@ -3720,6 +3732,8 @@ enum Message {
     FindClose,
     FindFocusProbe,
     FindFocusSynced(bool),
+    RemoteEditorFocusProbe,
+    RemoteEditorFocusSynced(bool),
     /// Start the next queued opted-in forward of the start-up pass.
     TunnelAutoStartNext,
     FilesRequestEditExternal,
@@ -4921,6 +4935,11 @@ struct App {
     active: usize,
     files: FilesState,
     remote_editor: Option<RemoteEditorState>,
+    /// True while the remote-file `text_editor` holds keyboard focus: set by
+    /// a click or edit inside it, cleared by a terminal click, pane focus,
+    /// tab switch, hiding the Filer, Escape, and synced from the widget
+    /// after every left click (`RemoteEditorFocusProbe`).
+    remote_editor_focused: bool,
     /// True while the Sender dock editor owns keyboard input (cleared on pane focus).
     sender_focused: bool,
     snippets_path: PathBuf,
@@ -5173,6 +5192,7 @@ impl App {
             active: 0,
             files: FilesState::new(),
             remote_editor: None,
+            remote_editor_focused: false,
             sender_focused: false,
             snippets_path,
             snippets,
@@ -5620,6 +5640,14 @@ impl App {
             .is_some_and(|editor| self.active_session_matches(&editor.session_key))
     }
 
+    /// The remote editor owns the keyboard only while its widget is focused
+    /// and shown: an open draft alone does not, nor does the tab's pane focus.
+    fn remote_editor_owns_keyboard(&self) -> bool {
+        self.remote_editor_focused
+            && self.active_editor_is_visible()
+            && self.docks.is_visible(dock::Panel::Filer)
+    }
+
     fn active_pane_matches(&self, pane_id: pane_grid::Pane, id: u64) -> bool {
         self.tabs
             .get(self.active)
@@ -5955,6 +5983,8 @@ impl App {
 
     fn activate_tab(&mut self, index: usize) {
         self.sender_focused = false;
+        // The editor is rebuilt for the new tab without widget focus.
+        self.remote_editor_focused = false;
         if index < self.tabs.len() {
             if self.active != index {
                 self.close_find_strip();
@@ -7845,6 +7875,7 @@ impl App {
                             .unwrap_or_default();
                         let id = self.next_remote_editor_id;
                         self.next_remote_editor_id = self.next_remote_editor_id.saturating_add(1);
+                        self.remote_editor_focused = false;
                         self.remote_editor = Some(RemoteEditorState {
                             id,
                             session,
@@ -7868,6 +7899,12 @@ impl App {
             Message::RemoteEditorAction(action) => {
                 if !self.active_editor_is_visible() {
                     return Task::none();
+                }
+                // A click focuses the widget; edits, moves and drags arrive
+                // only while it is focused. A wheel scroll over it does not
+                // take focus.
+                if !matches!(action, text_editor::Action::Scroll { .. }) {
+                    self.remote_editor_focused = true;
                 }
                 if let Some(editor) = self.remote_editor.as_mut() {
                     // Saving holds the mutex through network I/O. Never wait for it
@@ -8407,6 +8444,8 @@ impl App {
                     return Task::none();
                 }
                 trace_terminal_click_started(id);
+                // The click outside the remote editor unfocused it.
+                self.remote_editor_focused = false;
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.focus = pane_id;
                 }
@@ -8655,6 +8694,7 @@ impl App {
             Message::Focus(pane) => {
                 self.sender_focused = false;
                 self.find_focused = false;
+                self.remote_editor_focused = false;
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.focus = pane;
                 }
@@ -8991,13 +9031,20 @@ impl App {
                 // their text_editors capture the chords they bind or type,
                 // but have no Alt+V binding and ignore a key without text, so
                 // a chord can arrive here while either owns the keyboard. The
-                // remote editor owns it only while it is shown for the active
-                // session; another session's draft stays open but hidden and
-                // must not block that session's terminal. Drop an owned chord
-                // rather than act on the terminal. A claimed chord never falls
-                // through to PTY bytes. Paste still goes through RequestPaste
-                // and its multiline/NUL guard.
-                let keyboard_owned = self.sender_focused || self.active_editor_is_visible();
+                // remote editor owns it only while its text_editor has
+                // keyboard focus and is shown for the active session; an open
+                // draft alone (another session's, or this session's after a
+                // terminal click or with the Filer closed) must not block the
+                // terminal. Drop an owned chord rather than act on the
+                // terminal. A claimed chord never falls through to PTY bytes.
+                // Paste still goes through RequestPaste and its multiline/NUL
+                // guard.
+                // text_editor's Escape (Unfocus) is not captured and arrives
+                // here; the editor no longer owns the keyboard.
+                if key.as_ref() == keyboard::Key::Named(Named::Escape) {
+                    self.remote_editor_focused = false;
+                }
+                let keyboard_owned = self.sender_focused || self.remote_editor_owns_keyboard();
                 match terminal_clipboard_chord(&key, modifiers, self.shortcut_platform()) {
                     Some(_) if keyboard_owned => return Task::none(),
                     Some(TerminalClipboardChord::Copy) => {
@@ -9054,6 +9101,9 @@ impl App {
                 if !self.docks.is_visible(dock::Panel::Sender) {
                     self.sender_focused = false;
                 }
+                if !self.docks.is_visible(dock::Panel::Filer) {
+                    self.remote_editor_focused = false;
+                }
                 self.save_ui_state();
                 if !was_open && self.files_open() {
                     return self.files_became_visible();
@@ -9064,6 +9114,10 @@ impl App {
                 self.docks.close(panel);
                 if !self.docks.is_visible(dock::Panel::Sender) {
                     self.sender_focused = false;
+                }
+                // DockClose keeps the draft but drops the editor widget.
+                if !self.docks.is_visible(dock::Panel::Filer) {
+                    self.remote_editor_focused = false;
                 }
                 self.save_ui_state();
             }
@@ -9076,6 +9130,9 @@ impl App {
                 self.docks.fit_to_window(self.window_size.width);
                 if !self.docks.is_visible(dock::Panel::Sender) {
                     self.sender_focused = false;
+                }
+                if !self.docks.is_visible(dock::Panel::Filer) {
+                    self.remote_editor_focused = false;
                 }
                 self.save_ui_state();
                 if !was_open && self.files_open() {
@@ -9099,6 +9156,9 @@ impl App {
                 if !self.docks.is_visible(dock::Panel::Sender) {
                     self.sender_focused = false;
                 }
+                if !self.docks.is_visible(dock::Panel::Filer) {
+                    self.remote_editor_focused = false;
+                }
                 self.save_ui_state();
                 if !was_open && self.files_open() {
                     return self.files_became_visible();
@@ -9110,6 +9170,9 @@ impl App {
                 self.docks.toggle_collapsed(area);
                 if !self.docks.is_visible(dock::Panel::Sender) {
                     self.sender_focused = false;
+                }
+                if !self.docks.is_visible(dock::Panel::Filer) {
+                    self.remote_editor_focused = false;
                 }
                 self.save_ui_state();
                 if !was_open && self.files_open() {
@@ -9169,6 +9232,9 @@ impl App {
                 self.docks.fit_to_window(self.window_size.width);
                 if !self.docks.is_visible(dock::Panel::Sender) {
                     self.sender_focused = false;
+                }
+                if !self.docks.is_visible(dock::Panel::Filer) {
+                    self.remote_editor_focused = false;
                 }
                 self.save_ui_state();
                 if !was_open && self.files_open() {
@@ -9385,6 +9451,16 @@ impl App {
                 if self.find_focused {
                     self.sender_focused = false;
                 }
+            }
+            Message::RemoteEditorFocusProbe => {
+                if self.remote_editor.is_some() {
+                    return operation::is_focused(REMOTE_EDITOR_ID)
+                        .map(Message::RemoteEditorFocusSynced);
+                }
+                self.remote_editor_focused = false;
+            }
+            Message::RemoteEditorFocusSynced(focused) => {
+                self.remote_editor_focused = focused && self.remote_editor.is_some();
             }
             Message::FilesRequestEditExternal => return self.request_external_edit(),
             Message::ExternalEditOpened {
@@ -10815,6 +10891,7 @@ impl App {
                             .spacing(8)
                             .align_y(iced::Center),
                             text_editor(&editor.content)
+                                .id(REMOTE_EDITOR_ID)
                                 .on_action(Message::RemoteEditorAction)
                                 .font(Font::MONOSPACE)
                                 .height(220),
@@ -16640,6 +16717,50 @@ mod tests {
         assert_eq!(app.clipboard_read_log, vec![id]);
         let editor = app.remote_editor.as_ref().expect("draft stays open");
         assert_eq!(editor.content.text(), "draft\n");
+    }
+
+    /// A left click elsewhere (a Filer button, the menu bar) unfocuses the
+    /// editor without publishing an editor action; the post-click probe
+    /// result is what hands Alt+V back to the terminal.
+    #[cfg(unix)]
+    #[test]
+    fn remote_editor_focus_probe_result_decides_clipboard_chord_owner() {
+        let (mut app, id) = app_with_live_local_terminal("remote-editor-probe");
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+        let session_key = session_profile_key(&app.tabs[app.active].profile);
+        let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+            "/etc/motd",
+            "remote text\n",
+        ))));
+        app.remote_editor = Some(RemoteEditorState {
+            id: 1,
+            session: app.tabs[app.active].profile.clone(),
+            session_key,
+            remote: "/etc/motd".into(),
+            handle,
+            content: text_editor::Content::with_text("draft\n"),
+            saving: false,
+            dirty: true,
+            conflict: false,
+            discard_confirm: false,
+            error: None,
+        });
+        click_remote_editor(&mut app);
+        let _ = app.update(Message::RemoteEditorFocusSynced(true));
+        let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+        assert!(
+            app.clipboard_read_log.is_empty(),
+            "probe confirms editor focus"
+        );
+
+        let _ = app.update(Message::RemoteEditorFocusSynced(false));
+        let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+        assert_eq!(app.clipboard_read_log, vec![id], "probe reports focus lost");
+        assert_eq!(
+            app.remote_editor.as_ref().map(|e| e.content.text()),
+            Some("draft\n".to_owned())
+        );
     }
 
     /// Same session: a textless clipboard chord the focused remote editor
