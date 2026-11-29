@@ -249,6 +249,129 @@ fn terminal_clipboard_chord(
     claimed.then_some(chord)
 }
 
+/// App-wide keyboard and file-drop routing for `event::listen_with`. A named
+/// fn rather than a closure so tests can check which `event::Status` values
+/// reach `update`: apart from the explicit global chords below, a key that a
+/// focused widget Captured (Sender or dialog text editors, IME text) never
+/// becomes `Message::Event`, so those fields keep their own copy/paste and
+/// typed text instead of triggering terminal shortcuts.
+fn route_runtime_event(
+    event: iced::Event,
+    status: event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match &event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if privacy_lock_chord(key, *modifiers) =>
+        {
+            Some(Message::TogglePrivacyLock)
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if focus_mode_chord(key, *modifiers) =>
+        {
+            Some(Message::KeyChord(KeyChord::FocusMode))
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if free_type_chord(key, *modifiers) =>
+        {
+            Some(Message::KeyChord(KeyChord::FreeType))
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if remote_keys_chord(key, *modifiers) =>
+        {
+            Some(Message::KeyChord(KeyChord::RemoteKeys))
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored && local_navigation_chord(key, *modifiers) =>
+        {
+            Some(Message::KeyChord(KeyChord::LocalNavigation))
+        }
+        // A focused text field can consume Escape. Route only this
+        // captured key to dialog dismissal; never leak it to SSH.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        }) if status == event::Status::Captured => Some(Message::DismissModalKey),
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if captured_find_chord(key, *modifiers, status) =>
+        {
+            Some(Message::FindCapturedChord)
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if modifiers.command()
+                && matches!(
+                    key.as_ref(),
+                    keyboard::Key::Character("," | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8")
+                ) =>
+        {
+            Some(Message::Event(event))
+        }
+        // Keyboard-only viewport and explorer operations stay behind
+        // widget capture: text editors own their own keys.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored
+                && modifiers.command()
+                && modifiers.shift()
+                && matches!(key.as_ref(), keyboard::Key::Character("r" | "R")) =>
+        {
+            Some(Message::KeyChord(KeyChord::SplitRight))
+        }
+        // Ctrl/Cmd+Shift+F is retained-history Find (terminal-ux). The
+        // files dock moved to Ctrl/Cmd+Shift+O so the chords do not collide.
+        // Ignored-only, like the other viewport chords: a focused text
+        // field, including the Find input, owns its keys.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored
+                && modifiers.command()
+                && modifiers.shift()
+                && matches!(key.as_ref(), keyboard::Key::Character("f" | "F")) =>
+        {
+            Some(Message::KeyChord(KeyChord::Find))
+        }
+        // Plain Ctrl+F (Cmd+F on macOS) is the primary Find chord.
+        // This closure cannot read app state, so off macOS it emits
+        // FindOrForward and `update` decides: alt-screen programs
+        // (vim, less, htop) still get 0x06, otherwise Find opens.
+        // Returning this message instead of Message::Event is what
+        // keeps the key off the ordinary KeyPressed path, so it is
+        // delivered exactly once. On macOS `command()` is Cmd, which
+        // never reaches a PTY as a control byte, so Cmd+F opens Find
+        // unconditionally and Ctrl+F still falls through to the PTY.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored
+                && modifiers.command()
+                && !modifiers.shift()
+                && !modifiers.alt()
+                && matches!(key.as_ref(), keyboard::Key::Character("f" | "F")) =>
+        {
+            Some(if cfg!(target_os = "macos") {
+                Message::KeyChord(KeyChord::Find)
+            } else {
+                Message::FindOrForward(event)
+            })
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored
+                && modifiers.command()
+                && modifiers.shift()
+                && matches!(key.as_ref(), keyboard::Key::Character("o" | "O")) =>
+        {
+            Some(Message::KeyChord(KeyChord::ToggleFiles))
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored
+                && modifiers.command()
+                && modifiers.shift()
+                && matches!(key.as_ref(), keyboard::Key::Character("j" | "J")) =>
+        {
+            Some(Message::KeyChord(KeyChord::AuxiliaryShell))
+        }
+        iced::Event::Window(iced::window::Event::FileDropped(_)) => Some(Message::Event(event)),
+        iced::Event::Keyboard(_) if status == event::Status::Ignored => Some(Message::Event(event)),
+        _ => None,
+    }
+}
+
 fn focus_mode_chord(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
     modifiers.alt()
         && !modifiers.control()
@@ -479,123 +602,7 @@ pub fn run(profiles_path: PathBuf, ssh_config: Option<PathBuf>) -> iced::Result 
             }),
             iced::window::resize_events().map(|(_, size)| Message::WindowResized(size)),
             iced::window::close_requests().map(|_| Message::Exit),
-            event::listen_with(|event, status, _| match &event {
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if privacy_lock_chord(key, *modifiers) =>
-                {
-                    Some(Message::TogglePrivacyLock)
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if focus_mode_chord(key, *modifiers) =>
-                {
-                    Some(Message::KeyChord(KeyChord::FocusMode))
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if free_type_chord(key, *modifiers) =>
-                {
-                    Some(Message::KeyChord(KeyChord::FreeType))
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if remote_keys_chord(key, *modifiers) =>
-                {
-                    Some(Message::KeyChord(KeyChord::RemoteKeys))
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if status == event::Status::Ignored
-                        && local_navigation_chord(key, *modifiers) =>
-                {
-                    Some(Message::KeyChord(KeyChord::LocalNavigation))
-                }
-                // A focused text field can consume Escape. Route only this
-                // captured key to dialog dismissal; never leak it to SSH.
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                    ..
-                }) if status == event::Status::Captured => Some(Message::DismissModalKey),
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if captured_find_chord(key, *modifiers, status) =>
-                {
-                    Some(Message::FindCapturedChord)
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if modifiers.command()
-                        && matches!(
-                            key.as_ref(),
-                            keyboard::Key::Character(
-                                "," | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8"
-                            )
-                        ) =>
-                {
-                    Some(Message::Event(event))
-                }
-                // Keyboard-only viewport and explorer operations stay behind
-                // widget capture: text editors own their own keys.
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if status == event::Status::Ignored
-                        && modifiers.command()
-                        && modifiers.shift()
-                        && matches!(key.as_ref(), keyboard::Key::Character("r" | "R")) =>
-                {
-                    Some(Message::KeyChord(KeyChord::SplitRight))
-                }
-                // Ctrl/Cmd+Shift+F is retained-history Find (terminal-ux). The
-                // files dock moved to Ctrl/Cmd+Shift+O so the chords do not collide.
-                // Ignored-only, like the other viewport chords: a focused text
-                // field, including the Find input, owns its keys.
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if status == event::Status::Ignored
-                        && modifiers.command()
-                        && modifiers.shift()
-                        && matches!(key.as_ref(), keyboard::Key::Character("f" | "F")) =>
-                {
-                    Some(Message::KeyChord(KeyChord::Find))
-                }
-                // Plain Ctrl+F (Cmd+F on macOS) is the primary Find chord.
-                // This closure cannot read app state, so off macOS it emits
-                // FindOrForward and `update` decides: alt-screen programs
-                // (vim, less, htop) still get 0x06, otherwise Find opens.
-                // Returning this message instead of Message::Event is what
-                // keeps the key off the ordinary KeyPressed path, so it is
-                // delivered exactly once. On macOS `command()` is Cmd, which
-                // never reaches a PTY as a control byte, so Cmd+F opens Find
-                // unconditionally and Ctrl+F still falls through to the PTY.
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if status == event::Status::Ignored
-                        && modifiers.command()
-                        && !modifiers.shift()
-                        && !modifiers.alt()
-                        && matches!(key.as_ref(), keyboard::Key::Character("f" | "F")) =>
-                {
-                    Some(if cfg!(target_os = "macos") {
-                        Message::KeyChord(KeyChord::Find)
-                    } else {
-                        Message::FindOrForward(event)
-                    })
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if status == event::Status::Ignored
-                        && modifiers.command()
-                        && modifiers.shift()
-                        && matches!(key.as_ref(), keyboard::Key::Character("o" | "O")) =>
-                {
-                    Some(Message::KeyChord(KeyChord::ToggleFiles))
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if status == event::Status::Ignored
-                        && modifiers.command()
-                        && modifiers.shift()
-                        && matches!(key.as_ref(), keyboard::Key::Character("j" | "J")) =>
-                {
-                    Some(Message::KeyChord(KeyChord::AuxiliaryShell))
-                }
-                iced::Event::Window(iced::window::Event::FileDropped(_)) => {
-                    Some(Message::Event(event))
-                }
-                iced::Event::Keyboard(_) if status == event::Status::Ignored => {
-                    Some(Message::Event(event))
-                }
-                _ => None,
-            }),
+            event::listen_with(route_runtime_event),
             Subscription::run(pty_bridge),
             Subscription::run(transfer_bridge),
             Subscription::run(frame_bridge),
@@ -15314,6 +15321,194 @@ mod tests {
             let _ = app.update(alt_v());
             assert_eq!(app.status, "before", "{platform:?} must not claim Alt+V");
         }
+    }
+
+    /// A clipboard chord as winit delivers it: committed text rides along,
+    /// which is what turns an unclaimed Alt+letter into Meta (ESC letter).
+    fn clipboard_chord_key(ch: &str, modifiers: keyboard::Modifiers) -> Message {
+        let key = keyboard::Key::Character(ch.into());
+        let code = if ch == "c" {
+            keyboard::key::Code::KeyC
+        } else {
+            keyboard::key::Code::KeyV
+        };
+        Message::Event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: Some(ch.into()),
+            repeat: false,
+        }))
+    }
+
+    /// One active pane whose terminal is a real local PTY (`sleep`), so
+    /// `focused_terminal_id` is Some and copy reads a real (empty) selection.
+    #[cfg(unix)]
+    fn app_with_live_local_terminal(label: &str) -> (App, u64) {
+        let path = std::env::temp_dir().join(format!(
+            "inspirum-{label}-{}-nonexistent.json",
+            std::process::id()
+        ));
+        let mut app = App::boot(path, None);
+        let profile = Session::default();
+        let mut pane = app.new_terminal_pane(profile.clone());
+        let id = pane.id;
+        pane.terminal = Some(
+            terminal_core::TerminalBackend::new_with_event_sink(
+                id,
+                terminal_core::BackendSettings {
+                    shell: "/bin/sh".into(),
+                    args: vec!["-c".into(), "sleep 30".into()],
+                    working_directory: None,
+                },
+                Arc::new(|_, _| {}),
+            )
+            .expect("local PTY for the clipboard chord test"),
+        );
+        app.tabs.push(Workspace::new(profile, pane));
+        assert_eq!(app.focused_terminal_id(), Some(id));
+        (app, id)
+    }
+
+    #[test]
+    fn runtime_event_routing_forwards_only_ignored_clipboard_chords() {
+        use keyboard::Modifiers as M;
+        let window = iced::window::Id::unique();
+        for (ch, modifiers) in [
+            ("c", M::ALT),
+            ("v", M::ALT),
+            ("c", M::CTRL | M::SHIFT),
+            ("v", M::CTRL | M::SHIFT),
+            ("c", M::LOGO),
+            ("v", M::LOGO),
+        ] {
+            let Message::Event(event) = clipboard_chord_key(ch, modifiers) else {
+                unreachable!("clipboard_chord_key builds a keyboard event");
+            };
+            assert!(
+                route_runtime_event(event.clone(), event::Status::Captured, window).is_none(),
+                "a {modifiers:?}+{ch} the focused text field captured must not reach update"
+            );
+            assert!(
+                matches!(
+                    route_runtime_event(event, event::Status::Ignored, window),
+                    Some(Message::Event(iced::Event::Keyboard(
+                        keyboard::Event::KeyPressed { .. }
+                    )))
+                ),
+                "an ignored {modifiers:?}+{ch} must reach the terminal keyboard path"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn win_alt_copy_and_paste_on_live_terminal_write_nothing_to_the_pty() {
+        let (mut app, id) = app_with_live_local_terminal("win-alt-live");
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        app.status = "before".into();
+        app.pty_write_log.clear();
+        let _ = app.update(clipboard_chord_key("c", keyboard::Modifiers::ALT));
+        assert_eq!(
+            app.status, "No terminal text is selected.",
+            "Windows Alt+C must run CopySelection on the focused terminal"
+        );
+        assert!(
+            app.pty_write_log.is_empty(),
+            "Windows Alt+C must not send Meta-c, log={:?}",
+            app.pty_write_log
+        );
+
+        app.status = "before".into();
+        let _ = app.update(clipboard_chord_key("v", keyboard::Modifiers::ALT));
+        assert_eq!(
+            app.status, "before",
+            "Windows Alt+V must start the guarded clipboard read, not report an error"
+        );
+        assert!(
+            app.pty_write_log.is_empty(),
+            "Windows Alt+V must not send Meta-v; paste bytes only follow ClipboardRead, log={:?}",
+            app.pty_write_log
+        );
+
+        // Linux keeps Alt+C/V as Meta for the remote program.
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Linux);
+        for ch in ["c", "v"] {
+            app.pty_write_log.clear();
+            let _ = app.update(clipboard_chord_key(ch, keyboard::Modifiers::ALT));
+            assert_eq!(
+                app.pty_write_log,
+                vec![(id, [b"\x1b".as_slice(), ch.as_bytes()].concat())],
+                "Linux Alt+{ch} must reach the PTY as ESC {ch}"
+            );
+        }
+        assert_eq!(app.status, "before", "Linux Alt+C must not copy");
+    }
+
+    #[test]
+    fn claimed_clipboard_chord_without_live_terminal_writes_nothing() {
+        let path = std::env::temp_dir().join(format!(
+            "inspirum-win-alt-no-terminal-{}-nonexistent.json",
+            std::process::id()
+        ));
+        let mut app = App::boot(path, None);
+        let profile = Session::default();
+        let pane = app.new_terminal_pane(profile.clone());
+        app.tabs.push(Workspace::new(profile, pane));
+        assert_eq!(app.focused_terminal_id(), None);
+        use keyboard::Modifiers as M;
+        for (platform, modifiers) in [
+            (ShortcutPlatform::Windows, M::ALT),
+            (ShortcutPlatform::Windows, M::CTRL | M::SHIFT),
+            (ShortcutPlatform::Linux, M::CTRL | M::SHIFT),
+        ] {
+            app.fake_shortcut_platform = Some(platform);
+            app.pty_write_log.clear();
+            let _ = app.update(clipboard_chord_key("c", modifiers));
+            assert!(
+                app.pty_write_log.is_empty(),
+                "{platform:?} {modifiers:?}+C is a copy chord and must not fall through \
+                 to the PTY, log={:?}",
+                app.pty_write_log
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sender_focus_keeps_win_alt_clipboard_chords_it_ignored() {
+        // iced's text_editor has no Alt+V binding and inserts only when the
+        // event carries text, so Sender can leave an Alt chord Ignored. It
+        // must still not copy from or paste into the terminal.
+        let (mut app, _id) = app_with_live_local_terminal("win-alt-sender");
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        app.sender_focused = true;
+        app.status = "before".into();
+        app.pty_write_log.clear();
+        let _ = app.update(pressed_key(
+            keyboard::Key::Character("c".into()),
+            keyboard::Modifiers::ALT,
+        ));
+        assert_eq!(app.status, "before", "Sender focus must block Alt+C copy");
+        assert!(app.sender_focused, "Alt+C must not take focus from Sender");
+
+        // No live terminal: a paste attempt would report it in the status.
+        let path = std::env::temp_dir().join(format!(
+            "inspirum-win-alt-sender-paste-{}-nonexistent.json",
+            std::process::id()
+        ));
+        let mut app = App::boot(path, None);
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        app.sender_focused = true;
+        app.status = "before".into();
+        let _ = app.update(pressed_key(
+            keyboard::Key::Character("v".into()),
+            keyboard::Modifiers::ALT,
+        ));
+        assert_eq!(app.status, "before", "Sender focus must block Alt+V paste");
+        assert!(app.pty_write_log.is_empty(), "log={:?}", app.pty_write_log);
     }
 
     #[test]
