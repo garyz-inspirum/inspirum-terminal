@@ -8,6 +8,30 @@ Selection remains owned by the terminal widget. Platform keyboard shortcuts cont
 to work; **Edit → Copy** copies the focused pane's selection. Remote clipboard requests are
 not forwarded to the desktop clipboard.
 
+### Word and line selection
+
+The same on Windows, Linux and macOS, with the left button. When the remote application
+has mouse reporting on, presses go to it instead; hold Shift to select locally.
+
+- **Double-click** a word selects it. Two presses count as a double-click when they hit the
+  same terminal cell within 400 ms (the session-list window). Word boundaries are
+  alacritty's defaults: spaces, tabs and ``,│`|:"'()[]{}<>`` end a word, so a path such as
+  `/var/log/messages` is one word and `host:22` is two. Double-clicking a bracket selects
+  through its matching bracket.
+- **Double-click the selected word again** (four presses in all) selects the whole logical
+  line, every wrapped row included. The pause between the two double-clicks may be any
+  length. The third press is an ordinary click, so the word highlight clears briefly before
+  the fourth press selects the line. A triple-click therefore does not select the line.
+- The second double-click selects the line only when it lands on the word the first one
+  selected, at the same position. On another word it selects that word; when new output
+  has moved the word, it selects whatever word is now under the pointer.
+- A copied line has no trailing newline, so pasting it does not press Enter.
+- A drag, a slow or moved press, a click in another pane or a click sent to a remote
+  application in mouse mode ends the sequence; the next double-click selects a word again.
+  After a line, the next double-click also selects a word.
+- Drag selection, plain clicks (which select nothing) and **Select to copy** are unchanged:
+  with Select to copy on, the word or line is copied when the button is released.
+
 ## Paste
 
 Paste is classified before it reaches the PTY. The default policy confirms every

@@ -4933,6 +4933,9 @@ struct App {
     /// opens it, then this is cleared so one double-click gesture cannot
     /// open twice. A right-click clears it.
     session_click: Option<(Instant, String)>,
+    /// Last left press that started a local terminal selection; classifies
+    /// the next press as a word or line double-click (`terminal_click_kind`).
+    terminal_click: Option<TerminalClick>,
     /// Group names whose session rows are hidden. Not written to UI state.
     /// A non-empty filter still shows matching rows inside a collapsed group.
     collapsed_groups: HashSet<String>,
@@ -5154,6 +5157,7 @@ impl App {
             selected_profile: None,
             selected_profile_key: None,
             session_click: None,
+            terminal_click: None,
             collapsed_groups: HashSet::new(),
             last_pointer: iced::Point::ORIGIN,
             context_menu: None,
@@ -5541,6 +5545,18 @@ impl App {
             .get(self.active)
             .and_then(|tab| tab.panes.get(pane_id))
             .is_some_and(|pane| pane.id == id && !pane.exited)
+    }
+
+    /// Grid cell of text-area pixel (x, y) in the active tab's `pane_id`.
+    fn terminal_cell_at(&self, pane_id: pane_grid::Pane, x: f32, y: f32) -> (i32, i32) {
+        let (width, height) = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| tab.panes.get(pane_id))
+            .map_or((TERMINAL_CELL_WIDTH, TERMINAL_CELL_HEIGHT), |pane| {
+                pane.cell_size
+            });
+        ((x / width).floor() as i32, (y / height).floor() as i32)
     }
 
     fn active_terminal_matches(&self, id: u64) -> bool {
@@ -8293,14 +8309,35 @@ impl App {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.focus = pane_id;
                 }
-                if self.command_terminal(
+                let now = Instant::now();
+                let cell = self.terminal_cell_at(pane_id, x, y);
+                let kind =
+                    terminal_click_kind(self.terminal_click.as_ref(), pane_id, id, cell, now);
+                self.terminal_click = Some(TerminalClick {
+                    pane: pane_id,
                     id,
-                    terminal_core::BackendCommand::SelectStart(
-                        terminal_core::SelectionType::Simple,
+                    cell,
+                    at: now,
+                    kind,
+                });
+                let command = match kind {
+                    TerminalClickKind::Word => terminal_core::BackendCommand::SelectStart(
+                        terminal_core::SelectionType::Semantic,
                         x,
                         y,
                     ),
-                ) {
+                    TerminalClickKind::Line => {
+                        terminal_core::BackendCommand::SelectWordThenLine(x, y)
+                    }
+                    TerminalClickKind::Plain | TerminalClickKind::PlainAfterWord => {
+                        terminal_core::BackendCommand::SelectStart(
+                            terminal_core::SelectionType::Simple,
+                            x,
+                            y,
+                        )
+                    }
+                };
+                if self.command_terminal(id, command) {
                     return self.defer_terminal_refresh(id);
                 }
             }
@@ -8321,6 +8358,14 @@ impl App {
                 if !self.active_terminal_matches(id) {
                     return Task::none();
                 }
+                // A press that moved to another cell is a drag, not a click:
+                // it cannot be half of a word or line double-click.
+                if let Some(click) = self.terminal_click
+                    && click.id == id
+                    && click.cell != self.terminal_cell_at(click.pane, x, y)
+                {
+                    self.terminal_click = None;
+                }
                 if self.command_terminal(id, terminal_core::BackendCommand::SelectUpdate(x, y)) {
                     return self.defer_terminal_refresh(id);
                 }
@@ -8329,6 +8374,9 @@ impl App {
                 if self.local_navigation.contains(&id) || !self.active_pane_matches(pane_id, id) {
                     return Task::none();
                 }
+                // A click the remote application received ends any local
+                // word/line double-click sequence.
+                self.terminal_click = None;
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.focus = pane_id;
                 }
@@ -13042,6 +13090,54 @@ fn session_double_click(previous: Instant, now: Instant) -> bool {
     now.saturating_duration_since(previous) <= SESSION_DOUBLE_CLICK
 }
 
+/// A left press on a terminal canvas that started a local selection.
+#[derive(Debug, Clone, Copy)]
+struct TerminalClick {
+    pane: pane_grid::Pane,
+    id: u64,
+    cell: (i32, i32),
+    at: Instant,
+    kind: TerminalClickKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalClickKind {
+    /// Plain press: drag or click selection (`SelectionType::Simple`).
+    Plain,
+    /// Second press of a double-click: select the word.
+    Word,
+    /// First press after a word double-click in the same pane; plain, but a
+    /// quick second press on the same cell asks for the line.
+    PlainAfterWord,
+    /// Second press of a repeated double-click: the line when it hits the
+    /// word selected before (the backend checks), otherwise the word.
+    Line,
+}
+
+/// Classify a left press at `cell` of terminal `id` in `pane`. Two presses on
+/// the same cell within the session-list window (400 ms) are a double-click;
+/// one after a plain press selects the word, one after a word double-click
+/// (with any pause between the two pairs) requests the line. Four presses,
+/// not three: the third press is a plain click and clears the word.
+fn terminal_click_kind(
+    previous: Option<&TerminalClick>,
+    pane: pane_grid::Pane,
+    id: u64,
+    cell: (i32, i32),
+    now: Instant,
+) -> TerminalClickKind {
+    let Some(previous) = previous.filter(|click| click.pane == pane && click.id == id) else {
+        return TerminalClickKind::Plain;
+    };
+    let double = previous.cell == cell && session_double_click(previous.at, now);
+    match previous.kind {
+        TerminalClickKind::Plain if double => TerminalClickKind::Word,
+        TerminalClickKind::PlainAfterWord if double => TerminalClickKind::Line,
+        TerminalClickKind::Word => TerminalClickKind::PlainAfterWord,
+        _ => TerminalClickKind::Plain,
+    }
+}
+
 /// Collapsed groups hide their rows only while the filter is empty.
 /// A query that matched a session (the caller already filtered) shows it.
 fn session_group_hides_rows(collapsed: bool, query: &str) -> bool {
@@ -15191,6 +15287,236 @@ mod tests {
             selection_starts(&app, id),
             ["simple", "word", "simple", "word-then-line"]
         );
+    }
+
+    fn click_n(
+        app: &mut App,
+        state: &mut TerminalCanvasState,
+        target: (pane_grid::Pane, u64),
+        point: iced::Point,
+        times: usize,
+    ) {
+        for _ in 0..times {
+            drive_terminal_canvas(
+                app,
+                state,
+                target,
+                terminal_core::TerminalMode::empty(),
+                &left_click(point),
+            );
+        }
+    }
+
+    /// Pretend the last terminal press happened `ago` earlier.
+    fn age_terminal_click(app: &mut App, ago: Duration) {
+        let click = app.terminal_click.as_mut().expect("a terminal press");
+        click.at = click.at.checked_sub(ago).expect("instant in range");
+    }
+
+    #[test]
+    fn word_double_click_may_pause_before_the_line_double_click() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line-pause");
+        let mut state = TerminalCanvasState::default();
+        let word = terminal_cell_point(5, 1);
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        // Reading the selected word before double-clicking it again is fine.
+        age_terminal_click(&mut app, Duration::from_secs(5));
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        assert_eq!(
+            selection_starts(&app, id),
+            ["simple", "word", "simple", "word-then-line"]
+        );
+    }
+
+    #[test]
+    fn slow_or_moved_presses_are_not_double_clicks() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line-slow");
+        let mut state = TerminalCanvasState::default();
+        let word = terminal_cell_point(5, 1);
+        // Second press after the 400 ms window: two plain clicks.
+        click_n(&mut app, &mut state, (pane, id), word, 1);
+        age_terminal_click(&mut app, Duration::from_millis(450));
+        click_n(&mut app, &mut state, (pane, id), word, 1);
+        // Second press on a different cell: plain as well.
+        click_n(
+            &mut app,
+            &mut state,
+            (pane, id),
+            terminal_cell_point(9, 1),
+            1,
+        );
+        // Word, then a third press, then a fourth press too late: plain.
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        click_n(&mut app, &mut state, (pane, id), word, 1);
+        age_terminal_click(&mut app, Duration::from_millis(450));
+        click_n(&mut app, &mut state, (pane, id), word, 1);
+        assert_eq!(
+            selection_starts(&app, id),
+            [
+                "simple", "simple", "simple", "simple", "word", "simple", "simple"
+            ]
+        );
+    }
+
+    #[test]
+    fn triple_click_does_not_select_the_line_and_line_ends_the_sequence() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line-triple");
+        let mut state = TerminalCanvasState::default();
+        let word = terminal_cell_point(5, 1);
+        click_n(&mut app, &mut state, (pane, id), word, 6);
+        assert_eq!(
+            selection_starts(&app, id),
+            [
+                "simple",
+                "word",
+                "simple",
+                "word-then-line",
+                "simple",
+                "word"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drag_is_never_half_of_a_word_or_line_double_click() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line-drag");
+        let mut state = TerminalCanvasState::default();
+        let word = terminal_cell_point(5, 1);
+        let drag = |from: iced::Point, to: iced::Point| {
+            [
+                (mouse::Event::ButtonPressed(mouse::Button::Left), from),
+                (mouse::Event::CursorMoved { position: to }, to),
+                (mouse::Event::ButtonReleased(mouse::Button::Left), to),
+            ]
+        };
+        let empty = terminal_core::TerminalMode::empty();
+        // Drag, then press the drag's start cell: plain, not a word.
+        drive_terminal_canvas(
+            &mut app,
+            &mut state,
+            (pane, id),
+            empty,
+            &drag(word, terminal_cell_point(12, 1)),
+        );
+        click_n(&mut app, &mut state, (pane, id), word, 1);
+        // Word double-click, then a drag: the next double-click is a word again.
+        age_terminal_click(&mut app, Duration::from_millis(450));
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        drive_terminal_canvas(
+            &mut app,
+            &mut state,
+            (pane, id),
+            empty,
+            &drag(word, terminal_cell_point(12, 1)),
+        );
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        assert_eq!(
+            selection_starts(&app, id),
+            [
+                "simple", "simple", "simple", "word", "simple", "simple", "word"
+            ]
+        );
+        // The drag itself still reaches the backend as a Simple selection
+        // followed by updates.
+        assert!(
+            app.backend_command_log
+                .iter()
+                .any(|(target, command)| *target == id && command.starts_with("SelectUpdate"))
+        );
+    }
+
+    #[test]
+    fn remote_mouse_mode_and_other_panes_end_the_word_line_sequence() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line-remote");
+        let mut state = TerminalCanvasState::default();
+        let word = terminal_cell_point(5, 1);
+        // Remote mouse mode: presses go to the remote app, no local selection.
+        for _ in 0..4 {
+            drive_terminal_canvas(
+                &mut app,
+                &mut state,
+                (pane, id),
+                terminal_core::TerminalMode::MOUSE_MODE,
+                &left_click(word),
+            );
+        }
+        assert!(selection_starts(&app, id).is_empty());
+        assert!(
+            app.backend_command_log
+                .iter()
+                .any(|(target, command)| *target == id && command.starts_with("MouseReportAt"))
+        );
+
+        // Word double-click, a remote press, then a double-click: a word.
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        drive_terminal_canvas(
+            &mut app,
+            &mut state,
+            (pane, id),
+            terminal_core::TerminalMode::MOUSE_MODE,
+            &left_click(word),
+        );
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+
+        // Word double-click, a press in another pane, then a double-click.
+        let other = app.new_terminal_pane(app.tabs[0].profile.clone());
+        let other_id = other.id;
+        let (other_pane, _) = app.tabs[0]
+            .panes
+            .split(pane_grid::Axis::Vertical, pane, other)
+            .expect("split");
+        let mut other_state = TerminalCanvasState::default();
+        click_n(&mut app, &mut other_state, (other_pane, other_id), word, 1);
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        assert_eq!(
+            selection_starts(&app, id),
+            ["simple", "word", "simple", "word", "simple", "word"]
+        );
+        assert_eq!(selection_starts(&app, other_id), ["simple"]);
+    }
+
+    #[test]
+    fn repeated_double_click_selects_the_logical_line_of_the_same_word() {
+        use terminal_core::ClickProbe::{Simple, Word, WordThenLine};
+        let size = drag_test_size();
+        let line = "ls /var/log/messages here";
+        let at = |column| drag_xy(column, 0.4, 0);
+        let word = |column| Word(at(column).0, at(column).1);
+        let plain = |column| Simple(at(column).0, at(column).1);
+        let promote = |column| WordThenLine(at(column).0, at(column).1);
+        let probe = |clicks: &[terminal_core::ClickProbe]| {
+            terminal_core::probe_click_selection(&size, &[line, "next"], clicks)
+        };
+        assert_eq!(probe(&[word(12)]), "/var/log/messages");
+        // Any cell of the selected word promotes; the copied line has no
+        // trailing newline, so pasting it never presses Enter.
+        assert_eq!(probe(&[word(12), plain(5), promote(5)]), line);
+        assert_eq!(probe(&[word(12), plain(19), promote(19)]), line);
+        // A different word, or no word double-click before: just the word.
+        assert_eq!(probe(&[word(12), plain(22), promote(22)]), "here");
+        assert_eq!(probe(&[plain(0), promote(0)]), "ls");
+        // A third repeat after the line starts over with the word.
+        assert_eq!(
+            probe(&[word(0), plain(0), promote(0), plain(0), promote(0)]),
+            "ls"
+        );
+    }
+
+    #[test]
+    fn line_double_click_takes_every_wrapped_row_of_the_logical_line() {
+        use terminal_core::ClickProbe::{Simple, Word, WordThenLine};
+        let size = terminal_core::TerminalSize::for_layout(
+            terminal_core::Size::new(10.0 * DRAG_CELL_W, 4.0 * DRAG_CELL_H),
+            terminal_core::Size::new(DRAG_CELL_W, DRAG_CELL_H),
+        )
+        .expect("grid");
+        let (x, y) = drag_xy(2, 0.4, 1);
+        let text = terminal_core::probe_click_selection(
+            &size,
+            &["before", "abcdefghij klmno", "after"],
+            &[Word(x, y), Simple(x, y), WordThenLine(x, y)],
+        );
+        assert_eq!(text, "abcdefghij klmno");
     }
 
     #[test]

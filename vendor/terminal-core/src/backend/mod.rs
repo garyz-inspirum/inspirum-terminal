@@ -61,6 +61,11 @@ pub enum BackendCommand {
     Scroll(i32),
     Resize(Size, Size),
     SelectStart(SelectionType, f32, f32),
+    /// Repeated double-click at (x, y): select the whole logical line (wrapped
+    /// rows included) when the cell is inside the word the previous
+    /// `SelectStart(Semantic, ..)` selected and that word is still at the same
+    /// grid position; otherwise select the word, like `SelectStart(Semantic)`.
+    SelectWordThenLine(f32, f32),
     SelectUpdate(f32, f32),
     ProcessLink(LinkAction, Point),
     MouseReportAt(MouseButton, MouseModifiers, f32, f32, bool),
@@ -230,6 +235,10 @@ pub struct TerminalBackend {
     /// Where a Simple drag selection was pressed (see
     /// `start_drag_selection`); `None` for other selection types.
     selection_anchor: Option<DragAnchor>,
+    /// Word range of the last double-click (`SelectStart(Semantic)`), kept
+    /// across later plain presses so `SelectWordThenLine` can tell whether
+    /// it lands on the same word. Consumed by `SelectWordThenLine`.
+    last_word: Option<SelectionRange>,
     subscription_shutdown: Arc<AtomicBool>,
     subscription_thread: Option<JoinHandle<()>>,
 }
@@ -381,6 +390,7 @@ impl TerminalBackend {
             notifier,
             last_content: initial_content,
             selection_anchor: None,
+            last_word: None,
             subscription_shutdown,
             subscription_thread: Some(subscription_thread),
         })
@@ -402,6 +412,16 @@ impl TerminalBackend {
             }
             BackendCommand::SelectStart(selection_type, x, y) => {
                 self.start_selection(&mut term, selection_type, x, y);
+            }
+            BackendCommand::SelectWordThenLine(x, y) => {
+                select_word_then_line(
+                    &mut term,
+                    &mut self.selection_anchor,
+                    &mut self.last_word,
+                    &self.size,
+                    x,
+                    y,
+                );
             }
             BackendCommand::SelectUpdate(x, y) => {
                 self.update_selection(&mut term, x, y);
@@ -441,7 +461,7 @@ impl TerminalBackend {
     pub fn selectable_content(&self) -> String {
         let term = self.term.clone();
         let terminal = term.lock();
-        terminal.selection_to_string().unwrap_or_default()
+        selection_text(&terminal)
     }
 
     pub fn sync(&mut self) -> &RenderableContent {
@@ -737,6 +757,7 @@ impl TerminalBackend {
             x,
             y,
         );
+        remember_word(terminal, &mut self.last_word, selection_type);
     }
 
     fn update_selection(&mut self, terminal: &mut Term<EventProxy>, x: f32, y: f32) {
@@ -1026,6 +1047,57 @@ fn start_drag_selection<T>(
     }
 }
 
+/// A double-click records the word it selected for `select_word_then_line`.
+fn remember_word<T>(
+    terminal: &Term<T>,
+    last_word: &mut Option<SelectionRange>,
+    selection_type: SelectionType,
+) {
+    if selection_type == SelectionType::Semantic {
+        *last_word = terminal
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.to_range(terminal));
+    }
+}
+
+/// Second double-click of a word: the logical line when (x, y) hits the same
+/// word range the previous double-click selected, otherwise a new word.
+fn select_word_then_line<T>(
+    terminal: &mut Term<T>,
+    anchor: &mut Option<DragAnchor>,
+    last_word: &mut Option<SelectionRange>,
+    size: &TerminalSize,
+    x: f32,
+    y: f32,
+) {
+    let point = TerminalBackend::selection_point(x, y, size, terminal.grid().display_offset());
+    let word =
+        Selection::new(SelectionType::Semantic, point, selection_side(size, x)).to_range(terminal);
+    let same_word = word.is_some() && last_word.take() == word;
+    let selection_type = if same_word {
+        SelectionType::Lines
+    } else {
+        SelectionType::Semantic
+    };
+    start_drag_selection(terminal, anchor, size, selection_type, x, y);
+    remember_word(terminal, last_word, selection_type);
+}
+
+/// Copied text of the current selection. A line selection drops the newline
+/// alacritty appends, so pasting a copied line never presses Enter.
+fn selection_text<T>(terminal: &Term<T>) -> String {
+    let text = terminal.selection_to_string().unwrap_or_default();
+    let lines = terminal
+        .selection
+        .as_ref()
+        .is_some_and(|selection| selection.ty == SelectionType::Lines);
+    match text.strip_suffix('\n') {
+        Some(stripped) if lines => stripped.to_owned(),
+        _ => text,
+    }
+}
+
 fn update_drag_selection<T>(
     terminal: &mut Term<T>,
     anchor: &mut Option<DragAnchor>,
@@ -1172,6 +1244,69 @@ pub fn probe_drag_selection_steps(
         text: terminal.selection_to_string().unwrap_or_default(),
         selected,
     }
+}
+
+/// One left click for `probe_click_selection`, in text-area pixels.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClickProbe {
+    /// Plain press (`SelectStart(Simple)`).
+    Simple(f32, f32),
+    /// Double-click (`SelectStart(Semantic)`).
+    Word(f32, f32),
+    /// Repeated double-click (`SelectWordThenLine`).
+    WordThenLine(f32, f32),
+}
+
+/// Test seam: feed `lines` into a PTY-less `Term` of `size`, then run each
+/// click as press plus release at the same point through the same selection
+/// code as `BackendCommand::SelectStart`/`SelectWordThenLine`/`SelectUpdate`.
+/// Returns the copied text after the last click.
+#[doc(hidden)]
+pub fn probe_click_selection(size: &TerminalSize, lines: &[&str], clicks: &[ClickProbe]) -> String {
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+    let dimensions = TermSize::new(size.num_cols as usize, size.num_lines as usize);
+    let mut terminal = Term::new(term::Config::default(), &dimensions, VoidListener);
+    let mut parser: Processor<StdSyncHandler> = Processor::new();
+    parser.advance(&mut terminal, lines.join("\r\n").as_bytes());
+
+    let mut anchor = None;
+    let mut last_word = None;
+    for click in clicks {
+        let (x, y) = match *click {
+            ClickProbe::Simple(x, y) => {
+                start_drag_selection(
+                    &mut terminal,
+                    &mut anchor,
+                    size,
+                    SelectionType::Simple,
+                    x,
+                    y,
+                );
+                (x, y)
+            }
+            ClickProbe::Word(x, y) => {
+                start_drag_selection(
+                    &mut terminal,
+                    &mut anchor,
+                    size,
+                    SelectionType::Semantic,
+                    x,
+                    y,
+                );
+                remember_word(&terminal, &mut last_word, SelectionType::Semantic);
+                (x, y)
+            }
+            ClickProbe::WordThenLine(x, y) => {
+                select_word_then_line(&mut terminal, &mut anchor, &mut last_word, size, x, y);
+                (x, y)
+            }
+        };
+        update_drag_selection(&mut terminal, &mut anchor, size, x, y);
+    }
+    selection_text(&terminal)
 }
 
 /// Grid rows of scrollback kept per pane (above the screen).
@@ -1518,5 +1653,70 @@ mod display_snapshot_tests {
     fn row_ranges_ignore_cells_outside_visible_row_count() {
         let cells = vec![cell(0, 0, 'a'), cell(4, 0, 'x')];
         assert_eq!(display_row_ranges(2, &cells), vec![(0, 1), (0, 0)]);
+    }
+}
+
+#[cfg(test)]
+mod click_selection_tests {
+    use super::*;
+
+    fn size(columns: f32) -> TerminalSize {
+        TerminalSize::for_layout(Size::new(columns * 10.0, 40.0), Size::new(10.0, 10.0))
+            .expect("grid")
+    }
+
+    #[test]
+    fn repeated_double_click_on_the_same_word_selects_its_line_without_newline() {
+        let size = size(40.0);
+        let lines = ["echo alpha beta", "next"];
+        let (x, y) = (7.0 * 10.0 + 4.0, 5.0);
+        assert_eq!(
+            probe_click_selection(&size, &lines, &[ClickProbe::Word(x, y)]),
+            "alpha"
+        );
+        assert_eq!(
+            probe_click_selection(
+                &size,
+                &lines,
+                &[
+                    ClickProbe::Word(x, y),
+                    ClickProbe::Simple(x, y),
+                    ClickProbe::WordThenLine(x, y)
+                ]
+            ),
+            "echo alpha beta"
+        );
+        // A different word is selected as a word, not promoted.
+        let other = 12.0 * 10.0 + 4.0;
+        assert_eq!(
+            probe_click_selection(
+                &size,
+                &lines,
+                &[
+                    ClickProbe::Word(x, y),
+                    ClickProbe::Simple(other, y),
+                    ClickProbe::WordThenLine(other, y)
+                ]
+            ),
+            "beta"
+        );
+    }
+
+    #[test]
+    fn line_selection_spans_wrapped_rows() {
+        let size = size(6.0);
+        let (x, y) = (4.0, 5.0);
+        assert_eq!(
+            probe_click_selection(
+                &size,
+                &["abcdef gh", "next"],
+                &[
+                    ClickProbe::Word(x, y),
+                    ClickProbe::Simple(x, y),
+                    ClickProbe::WordThenLine(x, y)
+                ]
+            ),
+            "abcdef gh"
+        );
     }
 }
