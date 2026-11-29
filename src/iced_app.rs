@@ -15503,6 +15503,62 @@ mod tests {
     }
 
     #[test]
+    fn double_click_on_another_word_then_again_selects_that_words_line() {
+        // App and backend together: the presses go through the canvas, and
+        // the selection starts they produce run through the backend's
+        // selection code at the pressed cells.
+        use terminal_core::ClickProbe::{Simple, Word, WordThenLine};
+        let (mut app, pane, id) = app_with_one_terminal("word-line-other-word");
+        let mut state = TerminalCanvasState::default();
+        let line = "alpha beta";
+        let (alpha, beta) = (1, 7);
+        let columns = [alpha, alpha, beta, beta, beta, beta];
+        for &column in &columns[..2] {
+            click_n(
+                &mut app,
+                &mut state,
+                (pane, id),
+                terminal_cell_point(column, 0),
+                1,
+            );
+        }
+        // The second double-click lands on another word: the backend selects
+        // beta, not the line. Double-clicking beta again selects its line.
+        age_terminal_click(&mut app, Duration::from_secs(1));
+        for &column in &columns[2..] {
+            click_n(
+                &mut app,
+                &mut state,
+                (pane, id),
+                terminal_cell_point(column, 0),
+                1,
+            );
+        }
+        let starts = selection_starts(&app, id);
+        assert_eq!(starts.len(), columns.len(), "{starts:?}");
+        let clicks: Vec<_> = starts
+            .iter()
+            .zip(columns)
+            .map(|(start, column)| {
+                let (x, y) = drag_xy(column, 0.4, 0);
+                match *start {
+                    "simple" => Simple(x, y),
+                    "word" => Word(x, y),
+                    "word-then-line" => WordThenLine(x, y),
+                    other => panic!("unexpected selection start {other}"),
+                }
+            })
+            .collect();
+        let size = drag_test_size();
+        let probe = |count: usize| {
+            terminal_core::probe_click_selection(&size, &[line, "next"], &clicks[..count])
+        };
+        assert_eq!(probe(2), "alpha");
+        assert_eq!(probe(4), "beta", "{starts:?}");
+        assert_eq!(probe(6), line, "{starts:?}");
+    }
+
+    #[test]
     fn line_double_click_takes_every_wrapped_row_of_the_logical_line() {
         use terminal_core::ClickProbe::{Simple, Word, WordThenLine};
         let size = terminal_core::TerminalSize::for_layout(
