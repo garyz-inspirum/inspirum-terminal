@@ -4982,6 +4982,10 @@ struct App {
     /// backend command (selection, scroll, mouse report) per terminal id.
     #[cfg(test)]
     backend_command_log: Vec<(u64, String)>,
+    /// Observation only: target terminal id of every clipboard read that
+    /// `RequestPaste` started. Unit tests cannot run the returned task.
+    #[cfg(test)]
+    clipboard_read_log: Vec<u64>,
     /// Replaces the focused pane's terminal mode reads; see `FakeFocusedModes`.
     #[cfg(test)]
     fake_focused_modes: Option<FakeFocusedModes>,
@@ -5220,6 +5224,8 @@ impl App {
             pty_write_log: Vec::new(),
             #[cfg(test)]
             backend_command_log: Vec::new(),
+            #[cfg(test)]
+            clipboard_read_log: Vec::new(),
             #[cfg(test)]
             fake_focused_modes: None,
             #[cfg(test)]
@@ -8291,6 +8297,8 @@ impl App {
                     return Task::none();
                 };
                 let targets = self.paste_targets(id);
+                #[cfg(test)]
+                self.clipboard_read_log.push(id);
                 return iced::clipboard::read()
                     .map(move |contents| Message::ClipboardRead(id, targets.clone(), contents));
             }
@@ -16314,6 +16322,84 @@ mod tests {
         ));
         assert_eq!(app.status, "before", "Sender focus must block Alt+V paste");
         assert!(app.pty_write_log.is_empty(), "log={:?}", app.pty_write_log);
+    }
+
+    /// Textless key as the runtime delivers it while a text field has focus
+    /// and leaves the key Ignored, routed through `route_runtime_event`.
+    fn ignored_textless_chord(ch: &str, modifiers: keyboard::Modifiers) -> Message {
+        let Message::Event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key,
+            location,
+            modifiers,
+            repeat,
+            ..
+        })) = clipboard_chord_key(ch, modifiers)
+        else {
+            unreachable!("clipboard_chord_key builds a keyboard event");
+        };
+        let event = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key,
+            location,
+            modifiers,
+            text: None,
+            repeat,
+        });
+        route_runtime_event(event, event::Status::Ignored, iced::window::Id::unique())
+            .expect("an ignored clipboard chord reaches update")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_editor_keeps_win_alt_clipboard_chords_it_ignored() {
+        let (mut app, id) = app_with_live_local_terminal("win-alt-remote-editor");
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        // Control: with no editor the same routed Alt+V starts a clipboard
+        // read for the focused terminal, so the log can see one.
+        let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+        assert_eq!(app.clipboard_read_log, vec![id]);
+
+        let session_key = session_profile_key(&app.tabs[app.active].profile);
+        let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+            "/etc/motd",
+            "remote text\n",
+        ))));
+        app.remote_editor = Some(RemoteEditorState {
+            id: 1,
+            session: app.tabs[app.active].profile.clone(),
+            session_key,
+            remote: "/etc/motd".into(),
+            handle,
+            content: text_editor::Content::with_text("remote text\n"),
+            saving: false,
+            dirty: false,
+            conflict: false,
+            discard_confirm: false,
+            error: None,
+        });
+        assert!(app.active_editor_is_visible());
+        assert_eq!(app.focused_terminal_id(), Some(id));
+        app.clipboard_read_log.clear();
+        app.pty_write_log.clear();
+        app.status = "before".into();
+        for ch in ["v", "c"] {
+            let _ = app.update(ignored_textless_chord(ch, keyboard::Modifiers::ALT));
+        }
+        assert!(
+            app.clipboard_read_log.is_empty(),
+            "Alt+V the remote editor ignored must not read the clipboard for the terminal"
+        );
+        assert!(app.pty_write_log.is_empty(), "log={:?}", app.pty_write_log);
+        assert_eq!(
+            app.status, "before",
+            "Alt+C must not copy the terminal selection"
+        );
+        let editor = app.remote_editor.as_ref().expect("editor stays open");
+        assert_eq!(editor.content.text(), "remote text\n");
+        assert!(!editor.dirty);
     }
 
     #[test]

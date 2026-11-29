@@ -59,6 +59,21 @@ impl RemoteEdit {
         })
     }
 
+    /// An already-downloaded edit of `text`, for app tests with no SFTP.
+    #[cfg(test)]
+    pub(crate) fn for_test(remote: &str, text: &str) -> Self {
+        let temp_dir = private_temp_dir().expect("private temp dir");
+        let working_path = temp_dir.path().join("working.txt");
+        fs::write(&working_path, text).expect("write working copy");
+        Self {
+            remote: remote.to_owned(),
+            original: text.as_bytes().to_vec(),
+            text: text.to_owned(),
+            temp_dir,
+            working_path,
+        }
+    }
+
     pub fn remote(&self) -> &str {
         &self.remote
     }
