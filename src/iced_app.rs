@@ -193,6 +193,53 @@ fn captured_find_chord(
         && matches!(key.as_ref(), keyboard::Key::Character("f" | "F"))
 }
 
+/// Desktop family that decides the terminal copy/paste chords. A value, not
+/// a `cfg!`, so the Windows-only routing can be unit-tested on Linux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutPlatform {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl ShortcutPlatform {
+    const CURRENT: Self = if cfg!(target_os = "macos") {
+        Self::MacOs
+    } else if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Linux
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalClipboardChord {
+    Copy,
+    Paste,
+}
+
+/// Terminal copy/paste chords for the active terminal. Cmd+C/V on macOS,
+/// Ctrl+Shift+C/V elsewhere. Plain Ctrl+C/V is never claimed: it stays the
+/// remote interrupt / literal-next byte.
+fn terminal_clipboard_chord(
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+    platform: ShortcutPlatform,
+) -> Option<TerminalClipboardChord> {
+    let chord = match key.as_ref() {
+        keyboard::Key::Character("c") => TerminalClipboardChord::Copy,
+        keyboard::Key::Character("v") => TerminalClipboardChord::Paste,
+        _ => return None,
+    };
+    let claimed = match platform {
+        ShortcutPlatform::MacOs => modifiers.macos_command(),
+        ShortcutPlatform::Windows | ShortcutPlatform::Linux => {
+            modifiers.control() && modifiers.shift()
+        }
+    };
+    claimed.then_some(chord)
+}
+
 fn focus_mode_chord(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
     modifiers.alt()
         && !modifiers.control()
@@ -4912,6 +4959,9 @@ struct App {
     /// Replaces the focused pane's terminal mode reads; see `FakeFocusedModes`.
     #[cfg(test)]
     fake_focused_modes: Option<FakeFocusedModes>,
+    /// Replaces `ShortcutPlatform::CURRENT` for keyboard routing tests.
+    #[cfg(test)]
+    fake_shortcut_platform: Option<ShortcutPlatform>,
     /// Explorer (local) column. Independent of the Filer sort.
     local_file_sort: FileSortColumn,
     local_file_sort_ascending: bool,
@@ -5141,6 +5191,8 @@ impl App {
             pty_write_log: Vec::new(),
             #[cfg(test)]
             fake_focused_modes: None,
+            #[cfg(test)]
+            fake_shortcut_platform: None,
             local_file_sort: FileSortColumn::Name,
             local_file_sort_ascending: true,
             remote_file_sort: FileSortColumn::Name,
@@ -5543,6 +5595,14 @@ impl App {
                 .iter()
                 .any(|(_, pane)| pane.id == id && !pane.exited)
         })
+    }
+
+    fn shortcut_platform(&self) -> ShortcutPlatform {
+        #[cfg(test)]
+        if let Some(platform) = self.fake_shortcut_platform {
+            return platform;
+        }
+        ShortcutPlatform::CURRENT
     }
 
     fn focused_terminal_id(&self) -> Option<u64> {
@@ -8812,25 +8872,22 @@ impl App {
                     keyboard::Key::Character("p") if modifiers.command() && modifiers.shift() => {
                         return self.update(Message::Commands);
                     }
-                    keyboard::Key::Character("c")
-                        if (cfg!(target_os = "macos") && modifiers.macos_command())
-                            || (!cfg!(target_os = "macos")
-                                && modifiers.control()
-                                && modifiers.shift()) =>
-                    {
+                    _ => {}
+                }
+                // Only Ignored keys reach this arm, and dialogs, menus, Find
+                // and Sender returned above, so focused text fields keep
+                // their own copy/paste. Paste still goes through RequestPaste
+                // and its multiline/NUL guard.
+                match terminal_clipboard_chord(&key, modifiers, self.shortcut_platform()) {
+                    Some(TerminalClipboardChord::Copy) => {
                         if let Some(id) = self.focused_terminal_id() {
                             return self.update(Message::CopySelection(id));
                         }
                     }
-                    keyboard::Key::Character("v")
-                        if (cfg!(target_os = "macos") && modifiers.macos_command())
-                            || (!cfg!(target_os = "macos")
-                                && modifiers.control()
-                                && modifiers.shift()) =>
-                    {
+                    Some(TerminalClipboardChord::Paste) => {
                         return self.update(Message::RequestPaste);
                     }
-                    _ => {}
+                    None => {}
                 }
 
                 if let Some(id) = self.focused_terminal_id()
@@ -15159,6 +15216,88 @@ mod tests {
                 keyboard::Modifiers::default(),
             ));
             assert!(app.open_menu.is_none() && app.dock_menu.is_none());
+        }
+    }
+
+    #[test]
+    fn win_alt_clipboard_chord_is_windows_only() {
+        use ShortcutPlatform::{Linux, MacOs, Windows};
+        use TerminalClipboardChord::{Copy, Paste};
+        use keyboard::Modifiers as M;
+        let c = keyboard::Key::Character("c".into());
+        let v = keyboard::Key::Character("v".into());
+        let chord = terminal_clipboard_chord;
+        // Windows: Alt(Option)+C/V is the two-key copy/paste.
+        assert_eq!(chord(&c, M::ALT, Windows), Some(Copy));
+        assert_eq!(chord(&v, M::ALT, Windows), Some(Paste));
+        // Existing chords stay on every platform.
+        assert_eq!(chord(&c, M::CTRL | M::SHIFT, Windows), Some(Copy));
+        assert_eq!(chord(&v, M::CTRL | M::SHIFT, Windows), Some(Paste));
+        assert_eq!(chord(&c, M::CTRL | M::SHIFT, Linux), Some(Copy));
+        assert_eq!(chord(&v, M::CTRL | M::SHIFT, Linux), Some(Paste));
+        assert_eq!(chord(&c, M::LOGO, MacOs), Some(Copy));
+        assert_eq!(chord(&v, M::LOGO, MacOs), Some(Paste));
+        // Ctrl+C stays the remote interrupt; Ctrl+V stays a PTY byte.
+        for platform in [Windows, Linux] {
+            assert_eq!(chord(&c, M::CTRL, platform), None);
+            assert_eq!(chord(&v, M::CTRL, platform), None);
+        }
+        // AltGr arrives as Ctrl+Alt on Windows and types text there.
+        assert_eq!(chord(&c, M::CTRL | M::ALT, Windows), None);
+        assert_eq!(chord(&v, M::CTRL | M::ALT, Windows), None);
+        // Other Alt combinations and other keys are not claimed.
+        assert_eq!(chord(&c, M::ALT | M::SHIFT, Windows), None);
+        assert_eq!(chord(&c, M::ALT | M::LOGO, Windows), None);
+        assert_eq!(
+            chord(&keyboard::Key::Character("x".into()), M::ALT, Windows),
+            None
+        );
+        // Linux and macOS keep Alt/Option+C/V for the remote program.
+        assert_eq!(chord(&c, M::ALT, Linux), None);
+        assert_eq!(chord(&v, M::ALT, Linux), None);
+        assert_eq!(chord(&c, M::ALT, MacOs), None);
+        assert_eq!(chord(&v, M::ALT, MacOs), None);
+    }
+
+    #[test]
+    fn win_alt_paste_routes_only_from_the_terminal_keyboard_path() {
+        let path = std::env::temp_dir().join(format!(
+            "inspirum-win-alt-paste-{}-nonexistent.json",
+            std::process::id()
+        ));
+        let alt_v = || {
+            pressed_key(
+                keyboard::Key::Character("v".into()),
+                keyboard::Modifiers::ALT,
+            )
+        };
+        let mut app = App::boot(path, None);
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        app.status = "before".into();
+        let _ = app.update(alt_v());
+        assert_eq!(
+            app.status, "Focus a connected terminal before pasting.",
+            "Windows Alt+V must take the guarded RequestPaste path"
+        );
+
+        // A dialog owns the keyboard: Alt+V must not request a paste.
+        app.status = "before".into();
+        app.dialog = Some(Dialog::About);
+        let _ = app.update(alt_v());
+        assert_eq!(app.status, "before", "dialog must block Alt+V paste");
+        app.dialog = None;
+
+        // Focused Find input owns the keyboard too.
+        app.find_focused = true;
+        let _ = app.update(alt_v());
+        assert_eq!(app.status, "before", "Find input must block Alt+V paste");
+        app.find_focused = false;
+
+        // Off Windows, Alt+V is not a paste chord.
+        for platform in [ShortcutPlatform::Linux, ShortcutPlatform::MacOs] {
+            app.fake_shortcut_platform = Some(platform);
+            let _ = app.update(alt_v());
+            assert_eq!(app.status, "before", "{platform:?} must not claim Alt+V");
         }
     }
 
