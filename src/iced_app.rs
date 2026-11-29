@@ -16867,6 +16867,131 @@ mod tests {
         }
     }
 
+    /// Ctrl+Tab / Ctrl+Shift+Tab as the runtime delivers it when the
+    /// focused remote editor leaves the key Ignored.
+    #[cfg(unix)]
+    fn ignored_tab_cycle_key(shift: bool) -> Message {
+        let modifiers = if shift {
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT
+        } else {
+            keyboard::Modifiers::CTRL
+        };
+        let event = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        });
+        route_runtime_event(event, event::Status::Ignored, iced::window::Id::unique())
+            .expect("an ignored Ctrl+Tab reaches update")
+    }
+
+    /// With one tab, Ctrl+Tab and Ctrl+Shift+Tab resolve to the current
+    /// tab: nothing is rebuilt, the editor keeps widget focus and no click
+    /// probe runs, so it must keep owning Windows Alt+V. Only a real click
+    /// on the terminal hands the chord back, reading once for A.
+    #[cfg(unix)]
+    #[test]
+    fn one_tab_cycle_keeps_remote_editor_clipboard_focus() {
+        for shift in [false, true] {
+            let (mut app, id) =
+                app_with_live_local_terminal(&format!("remote-editor-one-tab-cycle-{shift}"));
+            app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+            let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+            let session_key = session_profile_key(&app.tabs[app.active].profile);
+            let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+                "/etc/motd",
+                "remote text\n",
+            ))));
+            app.remote_editor = Some(RemoteEditorState {
+                id: 1,
+                session: app.tabs[app.active].profile.clone(),
+                session_key,
+                remote: "/etc/motd".into(),
+                handle,
+                content: text_editor::Content::with_text("draft in A\n"),
+                saving: false,
+                dirty: true,
+                conflict: false,
+                discard_confirm: false,
+                error: None,
+            });
+            click_remote_editor(&mut app);
+            assert_eq!(app.tabs.len(), 1);
+
+            let _ = app.update(ignored_tab_cycle_key(shift));
+            assert_eq!(app.active, 0, "shift={shift}: one tab stays active");
+            assert!(app.docks.is_visible(dock::Panel::Filer));
+            app.clipboard_read_log.clear();
+            app.pty_write_log.clear();
+            let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+            assert!(
+                app.clipboard_read_log.is_empty(),
+                "shift={shift}: no-op tab cycle must leave Alt+V with the focused editor"
+            );
+            assert!(app.pty_write_log.is_empty(), "log={:?}", app.pty_write_log);
+
+            click_active_terminal(&mut app, id);
+            let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+            assert_eq!(
+                app.clipboard_read_log,
+                vec![id],
+                "shift={shift}: after a terminal click Alt+V reads once for A"
+            );
+            let editor = app.remote_editor.as_ref().expect("draft stays open");
+            assert_eq!(editor.content.text(), "draft in A\n");
+            assert!(editor.dirty);
+        }
+    }
+
+    /// Selecting the already-active tab, or an index past the end, switches
+    /// nothing, so the focused remote editor keeps Windows Alt+V.
+    #[cfg(unix)]
+    #[test]
+    fn same_or_invalid_tab_select_keeps_remote_editor_clipboard_focus() {
+        for index in [0, 7] {
+            let (mut app, id) =
+                app_with_live_local_terminal(&format!("remote-editor-noop-select-{index}"));
+            app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+            let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+            let session_key = session_profile_key(&app.tabs[app.active].profile);
+            let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+                "/etc/motd",
+                "remote text\n",
+            ))));
+            app.remote_editor = Some(RemoteEditorState {
+                id: 1,
+                session: app.tabs[app.active].profile.clone(),
+                session_key,
+                remote: "/etc/motd".into(),
+                handle,
+                content: text_editor::Content::with_text("draft in A\n"),
+                saving: false,
+                dirty: true,
+                conflict: false,
+                discard_confirm: false,
+                error: None,
+            });
+            click_remote_editor(&mut app);
+
+            let _ = app.update(Message::SelectTab(index));
+            assert_eq!(app.active, 0);
+            app.clipboard_read_log.clear();
+            let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+            assert!(
+                app.clipboard_read_log.is_empty(),
+                "SelectTab({index}) switched nothing; the editor keeps Alt+V"
+            );
+
+            click_active_terminal(&mut app, id);
+            let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+            assert_eq!(app.clipboard_read_log, vec![id]);
+        }
+    }
+
     #[test]
     fn menu_blocks_terminal_ime_cursor_updates() {
         let path = std::env::temp_dir().join(format!(
