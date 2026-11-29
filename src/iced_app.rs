@@ -8425,6 +8425,7 @@ impl App {
                     pane: pane_id,
                     id,
                     cell,
+                    x,
                     generation,
                     at: now,
                     kind,
@@ -8468,10 +8469,14 @@ impl App {
                     return Task::none();
                 }
                 // A press that moved to another cell is a drag, not a click:
-                // it cannot be half of a word or line double-click.
+                // it cannot be half of a word or line double-click. Neither
+                // can a plain press the backend turned into a one-glyph
+                // selection by moving it horizontally inside its cell.
                 if let Some(click) = self.terminal_click
                     && click.id == id
-                    && click.cell != self.terminal_cell_at(click.pane, x, y)
+                    && (click.cell != self.terminal_cell_at(click.pane, x, y)
+                        || (click.kind.starts_simple_selection()
+                            && terminal_core::single_glyph_drag_moved(click.x, x)))
                 {
                     self.terminal_click = None;
                 }
@@ -13213,6 +13218,8 @@ struct TerminalClick {
     pane: pane_grid::Pane,
     id: u64,
     cell: (i32, i32),
+    /// Text-area x of the press, as sent with `SelectStart`.
+    x: f32,
     /// Backend `content_generation` at the press. Output or a resize since
     /// a word double-click ends its promotion to the line.
     generation: Option<u64>,
@@ -13234,6 +13241,14 @@ enum TerminalClickKind {
     /// app does not know which; the backend remembers a fallback word (and
     /// forgets the word after a line), so the next double-click asks again.
     Line,
+}
+
+impl TerminalClickKind {
+    /// The press started a `SelectionType::Simple` drag selection, the only
+    /// kind the backend's one-glyph drag threshold applies to.
+    fn starts_simple_selection(self) -> bool {
+        matches!(self, Self::Plain | Self::PlainAfterWord)
+    }
 }
 
 /// Classify a left press at `cell` of terminal `id` in `pane`. Two presses on

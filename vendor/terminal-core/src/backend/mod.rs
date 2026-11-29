@@ -985,6 +985,13 @@ fn glyph_cells<T>(terminal: &Term<T>, point: Point) -> (Point, Point) {
 /// Vertical movement inside the cell does not count.
 const SINGLE_GLYPH_DRAG_THRESHOLD_PX: f32 = 3.0;
 
+/// Whether a Simple press at text-area x `press_x` that is now at `x` has
+/// moved far enough to select the pressed glyph. The app uses the same test
+/// to tell such a one-glyph drag from a click.
+pub fn single_glyph_drag_moved(press_x: f32, x: f32) -> bool {
+    (x - press_x).abs() >= SINGLE_GLYPH_DRAG_THRESHOLD_PX
+}
+
 /// Press position of a Simple drag selection: the text-area x it was pressed
 /// at and which end of the live selection's range holds the pressed glyph.
 /// The pressed grid cell itself is not stored: PTY output that scrolls the
@@ -1166,7 +1173,7 @@ fn update_drag_selection<T>(
             };
             // Rebuilt from the pressed cell on every move: an existing
             // selection's anchor side cannot change once the drag reverses.
-            let moved = (x - drag.x).abs() >= SINGLE_GLYPH_DRAG_THRESHOLD_PX;
+            let moved = single_glyph_drag_moved(drag.x, x);
             let anchor_first = glyph_cells(terminal, pressed).0;
             let current_first = glyph_cells(terminal, location).0;
             *anchor = Some(DragAnchor {
