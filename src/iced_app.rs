@@ -221,7 +221,13 @@ enum TerminalClipboardChord {
 /// Terminal copy/paste chords for the active terminal. Cmd+C/V on macOS,
 /// Ctrl+Shift+C/V elsewhere, plus plain Alt+C/V on Windows. Plain Ctrl+C/V
 /// is never claimed: it stays the remote interrupt / literal-next byte.
-/// Ctrl+Alt is excluded because Windows reports AltGr that way.
+/// Claiming Alt+C/V on Windows gives up Meta-c/Meta-v (ESC c / ESC v) there.
+///
+/// AltGr: on a layout with AltGr, winit (0.30, Windows) clears Ctrl and Alt
+/// while right Alt is held, so AltGr text arrives without Alt and never
+/// matches. On a layout without AltGr, right Alt is plain Alt and is claimed.
+/// Ctrl+Alt is excluded for the physical Ctrl+Alt chord, which Windows also
+/// treats as AltGr but winit reports with both modifiers set.
 fn terminal_clipboard_chord(
     key: &keyboard::Key,
     modifiers: keyboard::Modifiers,
@@ -8890,15 +8896,23 @@ impl App {
                     }
                     _ => {}
                 }
-                // Only Ignored keys reach this arm, and dialogs, menus, Find
-                // and Sender returned above, so focused text fields keep
-                // their own copy/paste. Paste still goes through RequestPaste
-                // and its multiline/NUL guard.
+                // Keys a focused widget Captured never get here
+                // (`route_runtime_event` forwards Ignored keys only), and
+                // menus, dialogs, Find and the privacy curtain returned above.
+                // Sender does not return above: its text_editor captures the
+                // chords it binds or types, but it has no Alt+V binding and
+                // ignores a key without text, so a chord can arrive here
+                // while Sender has focus. Drop it rather than act on the
+                // terminal. A claimed chord never falls through to PTY bytes.
+                // Paste still goes through RequestPaste and its
+                // multiline/NUL guard.
                 match terminal_clipboard_chord(&key, modifiers, self.shortcut_platform()) {
+                    Some(_) if self.sender_focused => return Task::none(),
                     Some(TerminalClipboardChord::Copy) => {
                         if let Some(id) = self.focused_terminal_id() {
                             return self.update(Message::CopySelection(id));
                         }
+                        return Task::none();
                     }
                     Some(TerminalClipboardChord::Paste) => {
                         return self.update(Message::RequestPaste);
@@ -15258,7 +15272,7 @@ mod tests {
             assert_eq!(chord(&c, M::CTRL, platform), None);
             assert_eq!(chord(&v, M::CTRL, platform), None);
         }
-        // AltGr arrives as Ctrl+Alt on Windows and types text there.
+        // Physical Ctrl+Alt (Windows' AltGr substitute) keeps typing text.
         assert_eq!(chord(&c, M::CTRL | M::ALT, Windows), None);
         assert_eq!(chord(&v, M::CTRL | M::ALT, Windows), None);
         // Other Alt combinations and other keys are not claimed.
