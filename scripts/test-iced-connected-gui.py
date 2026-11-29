@@ -75,6 +75,10 @@ LOGGED_ECHO_LINES = (
     "echo:SELROW DRAGPROBE PAD TO COL42 echo:SEL_OK=G",
     "echo:SEL_OK",
     "echo:CLICK_SENTINEL",
+    # Opt-in word/line double-click probe (INSPIRUM_GUI_WORD_LINE=1;
+    # WORD_LINE_PROBE_LINE / WORD_LINE_OUTPUT below).
+    "echo:WLROW WORDPICK WLTAIL=Z",
+    "echo:WL_OUTPUT",
 )
 
 # Opt-in duplicate-tab step: double-clicking an already-open saved session
@@ -176,6 +180,11 @@ class MonitoredSession(fixture.NativeSession):
             self.events.write("SCREEN_OFF")
             assert self.chan is not None
             self.chan.write("\x1b[?1049l")
+            return
+        if line == WORD_LINE_SAME_ROW_COMMAND:
+            self.events.write(WORD_LINE_SAME_ROW_EVENT)
+            assert self.chan is not None
+            self.chan.write(word_line_same_row_bytes())
             return
         super().handle_line(line)
 
@@ -794,6 +803,219 @@ def selection_paste_markers(log_text: str) -> list[str]:
             if line.split(" ", 1)[0] in SELECTION_PASTE_MARKERS]
 
 
+# Opt-in word/line probe (INSPIRUM_GUI_WORD_LINE=1). The product's terminal
+# click rule: two presses on the same cell within 400 ms select the word
+# (alacritty Semantic); a second double-click on that same word (four
+# presses, any pause between the pairs) selects its whole logical line; a
+# third fast press is a plain click; output or a resize between the pairs
+# ends the promotion. The fixture replies with the row
+# word_line_reply() (35 columns, WORDPICK at 18..25, space-bounded so it is a word
+# whatever the semantic escape set). Pasting the word or the line back is
+# not a fixture command, so neither runs anything; the shell's received
+# line is reduced to a fixed WORDLINE_PASTE_* marker, never logged itself.
+WORD_LINE_PROBE_LINE = "echo:WLROW WORDPICK WLTAIL=Z"
+WORD_LINE_WORD = "WORDPICK"
+# The probe row's y comes from its fixed prefix, not from WORDPICK: once a
+# double-click selects the word it renders dark-on-light (inverted) and
+# light-text OCR no longer reads it, while this prefix (columns 0..16) is
+# never part of a word selection. A line selection inverts it too; the
+# region stages of locate_visible_label read selected fills as well.
+WORD_LINE_ANCHOR = NATIVE_ECHO_PREFIX + "WLROW"
+# Allowlisted output used to end a promotion (any terminal output does).
+WORD_LINE_OUTPUT = "echo:WL_OUTPUT"
+# Probe C's output between the two pairs (Quill PR #160 finding 3). The
+# backend only promotes when the second pair hits the same word RANGE (grid
+# line + columns) at the same content generation; output that scrolls the
+# probe row changes the range, so the backend would pick a new word even
+# with generation invalidation disabled. The fixture answers this command
+# with output that adds no row: blank columns 0..1, the label, then CR (no
+# LF), so the cursor block rests on column 0, a blank cell away from the
+# label, and the label stays readable. It is not an ``echo:`` line, logs
+# only WORD_LINE_SAME_ROW_EVENT, and D's later WORD_LINE_OUTPUT row (21
+# columns from column 0) overwrites it.
+WORD_LINE_SAME_ROW_COMMAND = "wl-same-row"
+WORD_LINE_SAME_ROW_TEXT = "NATIVE_WLHOLD"
+WORD_LINE_SAME_ROW_EVENT = "WORDLINE_SAME_ROW_OUTPUT"
+WORD_LINE_SAME_ROW_INDENT = 2
+# Same grid row: OCR boxes of one rendered row agree to a pixel or two; a
+# moved row is a whole cell (about 19 px) away.
+WORD_LINE_SAME_ROW_TOLERANCE_PX = 3
+# Double-click press spacing: both presses well inside the 400 ms window
+# even when the GUI handles them late on a loaded host.
+MULTI_CLICK_DELAY_MS = 60
+# Pause between the two double-clicks of the word -> line gesture: longer
+# than the double-click window so presses 3-4 are a second pair, not a burst.
+WORD_LINE_PAIR_PAUSE_S = .7
+WORD_LINE_PASTE_MARKERS = (
+    "WORDLINE_PASTE_WORD_OK",
+    "WORDLINE_PASTE_LINE_OK",
+    "WORDLINE_PASTE_SENTINEL",
+    "WORDLINE_PASTE_MISMATCH",
+    "WORDLINE_PASTE_EMPTY",
+    "WORDLINE_PASTE_UNKNOWN",
+)
+
+
+def word_line_enabled(environ) -> bool:
+    return environ.get("INSPIRUM_GUI_WORD_LINE") == "1"
+
+
+WORD_LINE = word_line_enabled(os.environ)
+
+
+def word_line_reply() -> str:
+    """The row the fixture prints for WORD_LINE_PROBE_LINE (no CRLF)."""
+    return select_probe_reply(WORD_LINE_PROBE_LINE)
+
+
+def word_line_click_col() -> int:
+    """A column inside WORD_LINE_WORD, away from both of its edges."""
+    return reply_column(word_line_reply(), WORD_LINE_WORD) + 3
+
+
+def word_line_click_x(pane_left: float = 0) -> int:
+    """Integer window x at the centre of word_line_click_col()."""
+    col = word_line_click_col()
+    x = round(cell_x(col, .5, pane_left))
+    if x_to_col(x, pane_left) != col:
+        raise ValueError(f"click x={x} leaves column {col}")
+    return x
+
+
+def word_line_reset_click_x(pane_left: float = 0) -> int:
+    """Integer window x at the centre of column 2 (inside WORD_LINE_ANCHOR,
+    far from WORD_LINE_WORD): B's plain click on another cell ends A's
+    word -> line chain without relying on output (C owns that rule)."""
+    col = 2
+    x = round(cell_x(col, .5, pane_left))
+    if x_to_col(x, pane_left) != col:
+        raise ValueError(f"reset click x={x} leaves column {col}")
+    return x
+
+
+def word_line_anchor_region(height: int, pane_left: float = 0) -> tuple[int, int, int, int]:
+    """OCR region for WORD_LINE_ANCHOR: its own columns only, any row.
+
+    x runs from the pane's text inset (less 4 px) to the middle of the space
+    column after the anchor, so WORDPICK (selected or not) is never inside;
+    y spans the window because output scrolls the row.
+    """
+    reply = word_line_reply()
+    if reply_column(reply, WORD_LINE_ANCHOR) != 0:
+        raise ValueError(f"{WORD_LINE_ANCHOR!r} must start {reply!r}")
+    end = len(WORD_LINE_ANCHOR)  # the space column before WORD_LINE_WORD
+    if reply[end] != " " or reply_column(reply, WORD_LINE_WORD) != end + 1:
+        raise ValueError(f"{WORD_LINE_ANCHOR!r} must be followed by ' {WORD_LINE_WORD}'")
+    left = math.floor(cell_x(0, 0, pane_left)) - 4
+    right = math.floor(cell_x(end, .5, pane_left))
+    return left, 0, right, height
+
+
+def word_line_row_y(box, pane_left: float = 0, *, where: str = "") -> int:
+    """Centre y of the probe row from the WORD_LINE_ANCHOR box, after
+    checking the box spans the anchor's columns (0..len-1) to one cell."""
+    left, top, right, bottom = box
+    want_left = cell_x(0, 0, pane_left)
+    want_right = cell_x(len(WORD_LINE_ANCHOR), 0, pane_left)
+    if abs(left - want_left) > TERMINAL_CELL_W or abs(right - want_right) > TERMINAL_CELL_W:
+        raise RuntimeError(
+            f"word/line probe{where}: {WORD_LINE_ANCHOR!r} spans x={left}..{right}, expected "
+            f"{want_left:.1f}..{want_right:.1f} (columns 0..{len(WORD_LINE_ANCHOR) - 1}); "
+            f"bounds {box}"
+        )
+    return (top + bottom) // 2
+
+
+def word_line_same_row_bytes() -> str:
+    """What the fixture writes for WORD_LINE_SAME_ROW_COMMAND: no newline."""
+    return " " * WORD_LINE_SAME_ROW_INDENT + WORD_LINE_SAME_ROW_TEXT + "\r"
+
+
+def word_line_same_row_region(
+    height: int, row_y: int, pane_left: float = 0,
+) -> tuple[int, int, int, int]:
+    """OCR region for WORD_LINE_SAME_ROW_TEXT: columns 0 through its last
+    column (it starts at WORD_LINE_SAME_ROW_INDENT), rows strictly below
+    the probe row centre ``row_y`` (the cursor row is below every row the
+    probe printed)."""
+    left = math.floor(cell_x(0, 0, pane_left)) - 4
+    end = WORD_LINE_SAME_ROW_INDENT + len(WORD_LINE_SAME_ROW_TEXT)
+    right = math.ceil(cell_x(end, .5, pane_left))
+    return left, row_y + 1, right, height
+
+
+def require_word_line_same_row(before_y: int, after_y: int, tag: str) -> None:
+    """Raise unless the probe row is still on the screen row it was pressed
+    on: the second pair must hit the identical grid range, so only content
+    generation can end the promotion."""
+    if abs(after_y - before_y) > WORD_LINE_SAME_ROW_TOLERANCE_PX:
+        raise RuntimeError(
+            f"word/line probe ({tag}): probe row grid row moved from y={before_y} to "
+            f"y={after_y} across the between-pairs output (tolerance "
+            f"{WORD_LINE_SAME_ROW_TOLERANCE_PX} px); a moved word range would make the "
+            f"backend select a new word whatever the content generation"
+        )
+
+
+def classify_word_line_paste(line: str) -> str:
+    """Fixed marker for a line received while the word/line capture is armed.
+
+    Like classify_selection_paste: never contains ``line``; a unique
+    substring of the probe row is named by its inclusive columns.
+    """
+    reply = word_line_reply()
+    if line == WORD_LINE_WORD:
+        return "WORDLINE_PASTE_WORD_OK"
+    if line == reply:
+        return "WORDLINE_PASTE_LINE_OK"
+    if line == SELECT_CLICK_SENTINEL:
+        return "WORDLINE_PASTE_SENTINEL"
+    if not line:
+        return "WORDLINE_PASTE_EMPTY"
+    if reply.count(line) == 1:
+        start = reply.index(line)
+        return f"WORDLINE_PASTE_MISMATCH cols {start}..{start + len(line) - 1}"
+    return f"WORDLINE_PASTE_UNKNOWN len={len(line)}"
+
+
+def classify_captured_paste(mode: str | None, line: str) -> str:
+    """Fixture dispatch on probe_state["select_capture"]: "wordline" for the
+    word/line probe, anything else for the drag-selection probe."""
+    if mode == "wordline":
+        return classify_word_line_paste(line)
+    return classify_selection_paste(line)
+
+
+def word_line_paste_markers(log_text: str) -> list[str]:
+    """Ordered classify_word_line_paste markers in the event log."""
+    return [line for line in log_text.splitlines()
+            if line.split(" ", 1)[0] in WORD_LINE_PASTE_MARKERS]
+
+
+def require_no_line_before_return(markers: list[str], before: int, tag: str) -> None:
+    """Raise when the shell got a pasted line before the script pressed
+    Return: the copied text ended in a newline and the paste ran itself."""
+    if len(markers) > before:
+        raise RuntimeError(
+            f"word/line probe ({tag}): shell received {markers[before]} before Return "
+            f"was pressed; the copied selection ends in a newline and the paste "
+            f"executed by itself"
+        )
+
+
+def multi_click_argv(window: str, x: int, y: int, *, presses: int = 2) -> list[str]:
+    """xdotool argv: move to (x, y) in ``window``, then ``presses`` left
+    presses MULTI_CLICK_DELAY_MS apart (one X burst, no pointer motion)."""
+    if presses < 1:
+        raise ValueError(f"presses must be >= 1, got {presses}")
+    return ["xdotool", "mousemove", "--window", window, str(x), str(y),
+            "click", "--repeat", str(presses), "--delay", str(MULTI_CLICK_DELAY_MS), "1"]
+
+
+def multi_click(window: str, x: int, y: int, *, env: dict[str, str], presses: int = 2) -> None:
+    command(*multi_click_argv(window, x, y, presses=presses), env=env)
+
+
 def seed_clipboard(text: str, env: dict[str, str]) -> None:
     """Own the X CLIPBOARD with ``text`` via xclip, independently of the app.
 
@@ -926,7 +1148,7 @@ async def monitored_shell(
                 if probe_state.get("select_capture"):
                     # Log a fixed marker only, never the pasted text: if copy
                     # failed the clipboard may hold unrelated content.
-                    events.write(classify_selection_paste(line))
+                    events.write(classify_captured_paste(probe_state["select_capture"], line))
                 if line == "echo:FREE_TYPE_PROBE":
                     events.write("UNEXPECTED_FREE_TYPE_PTY_INPUT")
                 elif line == "echo:LOCK_PROBE":
@@ -939,6 +1161,10 @@ async def monitored_shell(
                     events.write("SCREEN_OFF")
                     alt_screen = False
                     stdout.write("\x1b[?1049l")
+                elif line == WORD_LINE_SAME_ROW_COMMAND:
+                    # Output that adds no row (word/line probe C).
+                    stdout.write(word_line_same_row_bytes())
+                    events.write(WORD_LINE_SAME_ROW_EVENT)
                 elif line in ("\x1b[D", "\x1bOD"):
                     events.write("REMOTE_CURSOR_LEFT")
                     stdout.write("NATIVE_REMOTE_CURSOR_LEFT\r\n")
@@ -4782,6 +5008,231 @@ async def wait_for(predicate, label: str, *, timeout: float = 22) -> None:
         await asyncio.sleep(.2)
 
 
+async def word_line_probe(
+    window: str, env: dict[str, str], destination: Path, events, probe_state: dict,
+    pty_cols: int,
+) -> None:
+    """Opt-in (INSPIRUM_GUI_WORD_LINE=1) connected word -> line proof.
+
+    Runs in the single full-width pane right after the drag and plain-click
+    probes. Every step is real presses on one terminal cell, then
+    Ctrl+Shift+C, Ctrl+Shift+V and Return; the oracle is the fixed
+    WORDLINE_PASTE_* marker the fixture logs for the line the shell
+    received, never OCR. OCR only finds the probe row's y (and checks its x
+    against the column geometry) after each output, because output can
+    scroll the row.
+
+      A  double-click on WORDPICK                 -> WORDPICK
+      B  output; plain click on the anchor; double-click, pause,
+         double-click -> the whole logical line (no newline: the paste
+         must not run before Return; the plain click, not the output,
+         ends A's chain)
+      C  output; double-click; same-row output; double-click -> WORDPICK
+         (output ends the promotion; without that this is the line. The
+         between-pairs output adds no row and the row is required not to
+         move, so the word range is identical and only the content
+         generation decides)
+      D  output; seed sentinel; three fast presses  -> sentinel
+         (the third press is a plain click that clears the word; a
+         triple-click must not select the line)
+
+    Linux/X11 only: this is not native Windows or macOS proof.
+    """
+    reply = word_line_reply()
+    if len(reply) > pty_cols:
+        raise RuntimeError(f"word/line probe reply needs {len(reply)} columns, PTY has {pty_cols}")
+    probe_echo = NATIVE_ECHO_PREFIX + WORD_LINE_PROBE_LINE[5:]
+    output_echo = NATIVE_ECHO_PREFIX + WORD_LINE_OUTPUT[5:]
+    word_col = reply_column(reply, WORD_LINE_WORD)
+    click_col = word_line_click_col()
+    click_x = word_line_click_x()
+    reset_x = word_line_reset_click_x()
+    outputs = 0
+
+    def log() -> str:
+        return events.path.read_text(encoding="utf-8")
+
+    async def shot(name: str) -> Path:
+        path = destination / f"connected-wordline-{name}.png"
+        await asyncio.to_thread(screenshot, window, path, env)
+        return path
+
+    async def locate_row(tag: str) -> int:
+        """y of the probe row, from the rendered WORD_LINE_ANCHOR box (the
+        selected WORDPICK is inverted and unreadable to light-text OCR).
+        Clicks stay at click_x, the known WORDPICK column."""
+        path = destination / f"connected-wordline-row-{tag}.png"
+        _, height = window_size(window, env)
+        box = await locate_rendered_label(
+            window, path, WORD_LINE_ANCHOR, env=env,
+            region=word_line_anchor_region(height),
+        )
+        return word_line_row_y(box, where=f" ({tag}) in {path.name}")
+
+    async def emit_output(tag: str) -> int:
+        """Make the shell print one allowlisted row and wait until it is
+        logged and rendered; return the probe row's (possibly scrolled) y."""
+        nonlocal outputs
+        outputs += 1
+        command("xdotool", "type", "--clearmodifiers", "--delay", "25",
+                WORD_LINE_OUTPUT, env=env)
+        command("xdotool", "key", "--clearmodifiers", "Return", env=env)
+        await wait_for(lambda: log().splitlines().count(output_echo) >= outputs,
+                       f"word/line probe ({tag}): {output_echo} #{outputs}",
+                       timeout=22 * TIME_SCALE)
+        await asyncio.sleep(.5 * TIME_SCALE)
+        return await locate_row(tag)
+
+    async def same_row_output(tag: str, row_y: int) -> int:
+        """Make the shell print output that adds no row (probe C), wait for
+        the fixture's WORD_LINE_SAME_ROW_EVENT and for the label to render,
+        and return the probe row's y located afresh (the caller requires it
+        unchanged). The content generation advances; the grid does not."""
+        before = log().splitlines().count(WORD_LINE_SAME_ROW_EVENT)
+        command("xdotool", "type", "--clearmodifiers", "--delay", "25",
+                WORD_LINE_SAME_ROW_COMMAND, env=env)
+        command("xdotool", "key", "--clearmodifiers", "Return", env=env)
+        await wait_for(
+            lambda: log().splitlines().count(WORD_LINE_SAME_ROW_EVENT) > before,
+            f"word/line probe ({tag}): {WORD_LINE_SAME_ROW_EVENT}",
+            timeout=22 * TIME_SCALE,
+        )
+        _, height = window_size(window, env)
+        path = destination / f"connected-wordline-same-row-{tag}.png"
+        await locate_rendered_label(
+            window, path, WORD_LINE_SAME_ROW_TEXT, env=env,
+            region=word_line_same_row_region(height, row_y),
+        )
+        return await locate_row(tag)
+
+    async def paste_round(tag: str, where: str) -> str:
+        """Copy, paste, prove no line arrived yet, Return; return the marker."""
+        before = len(word_line_paste_markers(log()))
+        command("xdotool", "key", "--clearmodifiers", "ctrl+shift+c", env=env)
+        await asyncio.sleep(.4 * TIME_SCALE)
+        probe_state["select_chunks"] = None
+        probe_state["select_capture"] = "wordline"
+        try:
+            command("xdotool", "key", "--clearmodifiers", "ctrl+shift+v", env=env)
+            deadline = time.monotonic() + 10 * TIME_SCALE
+            while not probe_state.get("select_chunks"):
+                if time.monotonic() >= deadline:
+                    path = await shot(f"{tag}-timeout")
+                    raise RuntimeError(
+                        f"word/line probe ({tag}): Ctrl+Shift+V delivered no bytes to the "
+                        f"shell (copy or paste failed); {where}; screenshot {path.name}"
+                    )
+                await asyncio.sleep(.1)
+            # Give a newline-terminated paste time to be split by the fixture.
+            await asyncio.sleep(.5 * TIME_SCALE)
+            require_no_line_before_return(word_line_paste_markers(log()), before, tag)
+            command("xdotool", "key", "--clearmodifiers", "Return", env=env)
+            deadline = time.monotonic() + 10 * TIME_SCALE
+            while True:
+                markers = word_line_paste_markers(log())
+                if len(markers) > before:
+                    return markers[before]
+                if time.monotonic() >= deadline:
+                    path = await shot(f"{tag}-timeout")
+                    raise RuntimeError(
+                        f"word/line probe ({tag}): no pasted line reached the shell within "
+                        f"{10 * TIME_SCALE:.0f} s; {where}; screenshot {path.name}"
+                    )
+                await asyncio.sleep(.2)
+        finally:
+            probe_state["select_capture"] = None
+
+    def require(tag: str, got: str, want: str, where: str, meaning: str) -> None:
+        if got != want:
+            raise RuntimeError(
+                f"word/line probe ({tag}): shell received {got}, expected {want} "
+                f"({meaning}); {where}"
+            )
+
+    command("xdotool", "type", "--clearmodifiers", "--delay", "25",
+            WORD_LINE_PROBE_LINE, env=env)
+    command("xdotool", "key", "--clearmodifiers", "Return", env=env)
+    await wait_for(lambda: probe_echo in log().splitlines(),
+                   "shell echo of the word/line probe row", timeout=22 * TIME_SCALE)
+    y = await locate_row("start")
+
+    def where(y: int) -> str:
+        return (f"presses at ({click_x}, {y}), column {click_col} inside {WORD_LINE_WORD!r} "
+                f"(columns {word_col}..{word_col + len(WORD_LINE_WORD) - 1}) of {reply!r}")
+
+    print(f"word/line probe: {where(y)}", flush=True)
+
+    # A: one double-click selects the word.
+    multi_click(window, click_x, y, env=env)
+    await asyncio.sleep(.5 * TIME_SCALE)
+    await shot("a-word")
+    got = await paste_round("A word", where(y))
+    require("A word", got, "WORDLINE_PASTE_WORD_OK", where(y),
+            "first double-click selects the word")
+    print(f"PASS word double-click: shell received {got} ({where(y)})", flush=True)
+
+    # B: fresh content, then double-click the word and double-click it again.
+    # A's word is on the same grid cells; a plain click on another cell of
+    # the row ends A's chain without relying on output invalidation, so B
+    # stays green when that is disabled and only C turns red.
+    y = await emit_output("b-reset")
+    multi_click(window, reset_x, y, env=env, presses=1)
+    await asyncio.sleep(WORD_LINE_PAIR_PAUSE_S * TIME_SCALE)
+    multi_click(window, click_x, y, env=env)
+    await asyncio.sleep(WORD_LINE_PAIR_PAUSE_S * TIME_SCALE)
+    await shot("b-word")
+    multi_click(window, click_x, y, env=env)
+    await asyncio.sleep(.5 * TIME_SCALE)
+    await shot("b-line")
+    got = await paste_round("B line", where(y))
+    require("B line", got, "WORDLINE_PASTE_LINE_OK", where(y),
+            "double-clicking the selected word again selects its whole logical line, "
+            "copied without a trailing newline")
+    print(f"PASS word then line: shell received {got} after two double-clicks "
+          f"{WORD_LINE_PAIR_PAUSE_S:.1f} s apart ({where(y)})", flush=True)
+
+    # C: output between the pairs ends the promotion. The between-pairs
+    # output adds no row, so both pairs press the identical grid cell and
+    # the word range is unchanged (asserted): only the content generation
+    # can turn the second pair into a word selection. Output that scrolled
+    # the row would move the range and pass C with invalidation broken.
+    y = await emit_output("c-reset")
+    multi_click(window, click_x, y, env=env)
+    await asyncio.sleep(.5 * TIME_SCALE)
+    await shot("c-word")
+    after = await same_row_output("c-between", y)
+    require_word_line_same_row(y, after, "C stale")
+    print(f"word/line probe (C): output between the pairs left the probe row at "
+          f"y={after} (pressed at y={y})", flush=True)
+    multi_click(window, click_x, y, env=env)
+    await asyncio.sleep(.5 * TIME_SCALE)
+    await shot("c-after-output")
+    got = await paste_round("C stale", where(y))
+    require("C stale", got, "WORDLINE_PASTE_WORD_OK", where(y),
+            "output between the double-clicks ends the promotion; the word stayed at "
+            "the same grid cells, so LINE_OK here means a stale word was promoted")
+    print(f"PASS output ends promotion: shell received {got} with the word at an "
+          f"unchanged grid range ({where(y)})", flush=True)
+
+    # D: a triple-click is a word double-click plus a plain click.
+    y = await emit_output("d-reset")
+    await asyncio.to_thread(seed_clipboard, SELECT_CLICK_SENTINEL, env)
+    multi_click(window, click_x, y, env=env, presses=3)
+    await asyncio.sleep(.5 * TIME_SCALE)
+    await shot("d-triple")
+    got = await paste_round("D triple", where(y))
+    require("D triple", got, "WORDLINE_PASTE_SENTINEL", where(y),
+            "the third press is a plain click that clears the word, so Ctrl+Shift+C "
+            "must not overwrite the xclip-seeded clipboard; LINE_OK means a triple-click "
+            "selected the line")
+    await wait_for(
+        lambda: log().splitlines().count("NATIVE_ECHO:CLICK_SENTINEL") >= 2,
+        "sentinel echo after the triple-click paste", timeout=10 * TIME_SCALE,
+    )
+    print(f"PASS triple-click is not a line selection: seeded sentinel survived "
+          f"({where(y)})", flush=True)
+
+
 async def click_filer_refresh(
     window: str, env: dict[str, str], shot_path: Path, *,
     path_bar_y: int, completed, label: str, attempt_timeout: float = 6,
@@ -7041,6 +7492,11 @@ async def main() -> int:
                     f"Ctrl+Shift+C after a click at ({click_x}, {select_y})",
                     flush=True,
                 )
+
+                if WORD_LINE:
+                    await word_line_probe(
+                        window, env, destination, events, probe_state, pty_cols,
+                    )
 
                 # Session menu, Sender editor and bottom-dock gear must own
                 # keyboard input locally. Arm the PTY watch only after the

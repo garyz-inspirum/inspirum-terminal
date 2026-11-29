@@ -59,6 +59,10 @@ const TERMINAL_ACCENT: Color = Color::from_rgb8(123, 176, 255);
 /// Stable widget id for the Find strip input. Opening the strip focuses it.
 const FIND_INPUT_ID: &str = "find-query";
 
+/// Stable widget id for the remote-file editor, so a click probe can ask
+/// whether it really holds keyboard focus.
+const REMOTE_EDITOR_ID: &str = "remote-file-editor";
+
 // Chrome colour lookups against the current WindTerm theme palette.
 fn fg() -> Color {
     theme::palette().text
@@ -191,6 +195,191 @@ fn captured_find_chord(
         && modifiers.command()
         && !modifiers.alt()
         && matches!(key.as_ref(), keyboard::Key::Character("f" | "F"))
+}
+
+/// Desktop family that decides the terminal copy/paste chords. A value, not
+/// a `cfg!`, so the Windows-only routing can be unit-tested on Linux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutPlatform {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl ShortcutPlatform {
+    const CURRENT: Self = if cfg!(target_os = "macos") {
+        Self::MacOs
+    } else if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Linux
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalClipboardChord {
+    Copy,
+    Paste,
+}
+
+/// Terminal copy/paste chords for the active terminal. Cmd+C/V on macOS,
+/// Ctrl+Shift+C/V elsewhere, plus plain Alt+C/V on Windows. Plain Ctrl+C/V
+/// is never claimed: it stays the remote interrupt / literal-next byte.
+/// Claiming Alt+C/V on Windows gives up Meta-c/Meta-v (ESC c / ESC v) there.
+///
+/// AltGr: on a layout with AltGr, winit (0.30, Windows) clears Ctrl and Alt
+/// while right Alt is held, so AltGr text arrives without Alt and never
+/// matches. On a layout without AltGr, right Alt is plain Alt and is claimed.
+/// Ctrl+Alt is excluded for the physical Ctrl+Alt chord, which Windows also
+/// treats as AltGr but winit reports with both modifiers set.
+fn terminal_clipboard_chord(
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+    platform: ShortcutPlatform,
+) -> Option<TerminalClipboardChord> {
+    let chord = match key.as_ref() {
+        keyboard::Key::Character("c") => TerminalClipboardChord::Copy,
+        keyboard::Key::Character("v") => TerminalClipboardChord::Paste,
+        _ => return None,
+    };
+    let claimed = match platform {
+        // `logo()`, not `macos_command()`: the latter is false off macOS
+        // and the platform here is a value so tests can pick it.
+        ShortcutPlatform::MacOs => modifiers.logo(),
+        ShortcutPlatform::Windows | ShortcutPlatform::Linux
+            if modifiers.control() && modifiers.shift() =>
+        {
+            true
+        }
+        ShortcutPlatform::Windows => {
+            modifiers.alt() && !modifiers.control() && !modifiers.shift() && !modifiers.logo()
+        }
+        ShortcutPlatform::Linux => false,
+    };
+    claimed.then_some(chord)
+}
+
+/// App-wide keyboard and file-drop routing for `event::listen_with`. A named
+/// fn rather than a closure so tests can check which `event::Status` values
+/// reach `update`: apart from the explicit global chords below, a key that a
+/// focused widget Captured (Sender or dialog text editors, IME text) never
+/// becomes `Message::Event`, so those fields keep their own copy/paste and
+/// typed text instead of triggering terminal shortcuts.
+fn route_runtime_event(
+    event: iced::Event,
+    status: event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match &event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if privacy_lock_chord(key, *modifiers) =>
+        {
+            Some(Message::TogglePrivacyLock)
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if focus_mode_chord(key, *modifiers) =>
+        {
+            Some(Message::KeyChord(KeyChord::FocusMode))
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if free_type_chord(key, *modifiers) =>
+        {
+            Some(Message::KeyChord(KeyChord::FreeType))
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if remote_keys_chord(key, *modifiers) =>
+        {
+            Some(Message::KeyChord(KeyChord::RemoteKeys))
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored && local_navigation_chord(key, *modifiers) =>
+        {
+            Some(Message::KeyChord(KeyChord::LocalNavigation))
+        }
+        // A focused text field can consume Escape. Route only this
+        // captured key to dialog dismissal; never leak it to SSH.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        }) if status == event::Status::Captured => Some(Message::DismissModalKey),
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if captured_find_chord(key, *modifiers, status) =>
+        {
+            Some(Message::FindCapturedChord)
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if modifiers.command()
+                && matches!(
+                    key.as_ref(),
+                    keyboard::Key::Character("," | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8")
+                ) =>
+        {
+            Some(Message::Event(event))
+        }
+        // Keyboard-only viewport and explorer operations stay behind
+        // widget capture: text editors own their own keys.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored
+                && modifiers.command()
+                && modifiers.shift()
+                && matches!(key.as_ref(), keyboard::Key::Character("r" | "R")) =>
+        {
+            Some(Message::KeyChord(KeyChord::SplitRight))
+        }
+        // Ctrl/Cmd+Shift+F is retained-history Find (terminal-ux). The
+        // files dock moved to Ctrl/Cmd+Shift+O so the chords do not collide.
+        // Ignored-only, like the other viewport chords: a focused text
+        // field, including the Find input, owns its keys.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored
+                && modifiers.command()
+                && modifiers.shift()
+                && matches!(key.as_ref(), keyboard::Key::Character("f" | "F")) =>
+        {
+            Some(Message::KeyChord(KeyChord::Find))
+        }
+        // Plain Ctrl+F (Cmd+F on macOS) is the primary Find chord.
+        // This closure cannot read app state, so off macOS it emits
+        // FindOrForward and `update` decides: alt-screen programs
+        // (vim, less, htop) still get 0x06, otherwise Find opens.
+        // Returning this message instead of Message::Event is what
+        // keeps the key off the ordinary KeyPressed path, so it is
+        // delivered exactly once. On macOS `command()` is Cmd, which
+        // never reaches a PTY as a control byte, so Cmd+F opens Find
+        // unconditionally and Ctrl+F still falls through to the PTY.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored
+                && modifiers.command()
+                && !modifiers.shift()
+                && !modifiers.alt()
+                && matches!(key.as_ref(), keyboard::Key::Character("f" | "F")) =>
+        {
+            Some(if cfg!(target_os = "macos") {
+                Message::KeyChord(KeyChord::Find)
+            } else {
+                Message::FindOrForward(event)
+            })
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored
+                && modifiers.command()
+                && modifiers.shift()
+                && matches!(key.as_ref(), keyboard::Key::Character("o" | "O")) =>
+        {
+            Some(Message::KeyChord(KeyChord::ToggleFiles))
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored
+                && modifiers.command()
+                && modifiers.shift()
+                && matches!(key.as_ref(), keyboard::Key::Character("j" | "J")) =>
+        {
+            Some(Message::KeyChord(KeyChord::AuxiliaryShell))
+        }
+        iced::Event::Window(iced::window::Event::FileDropped(_)) => Some(Message::Event(event)),
+        iced::Event::Keyboard(_) if status == event::Status::Ignored => Some(Message::Event(event)),
+        _ => None,
+    }
 }
 
 fn focus_mode_chord(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
@@ -421,125 +610,17 @@ pub fn run(profiles_path: PathBuf, ssh_config: Option<PathBuf>) -> iced::Result 
                 )) => Some(Message::FindFocusProbe),
                 _ => None,
             }),
-            iced::window::resize_events().map(|(_, size)| Message::WindowResized(size)),
-            iced::window::close_requests().map(|_| Message::Exit),
-            event::listen_with(|event, status, _| match &event {
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if privacy_lock_chord(key, *modifiers) =>
-                {
-                    Some(Message::TogglePrivacyLock)
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if focus_mode_chord(key, *modifiers) =>
-                {
-                    Some(Message::KeyChord(KeyChord::FocusMode))
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if free_type_chord(key, *modifiers) =>
-                {
-                    Some(Message::KeyChord(KeyChord::FreeType))
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if remote_keys_chord(key, *modifiers) =>
-                {
-                    Some(Message::KeyChord(KeyChord::RemoteKeys))
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if status == event::Status::Ignored
-                        && local_navigation_chord(key, *modifiers) =>
-                {
-                    Some(Message::KeyChord(KeyChord::LocalNavigation))
-                }
-                // A focused text field can consume Escape. Route only this
-                // captured key to dialog dismissal; never leak it to SSH.
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                    ..
-                }) if status == event::Status::Captured => Some(Message::DismissModalKey),
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if captured_find_chord(key, *modifiers, status) =>
-                {
-                    Some(Message::FindCapturedChord)
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if modifiers.command()
-                        && matches!(
-                            key.as_ref(),
-                            keyboard::Key::Character(
-                                "," | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8"
-                            )
-                        ) =>
-                {
-                    Some(Message::Event(event))
-                }
-                // Keyboard-only viewport and explorer operations stay behind
-                // widget capture: text editors own their own keys.
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if status == event::Status::Ignored
-                        && modifiers.command()
-                        && modifiers.shift()
-                        && matches!(key.as_ref(), keyboard::Key::Character("r" | "R")) =>
-                {
-                    Some(Message::KeyChord(KeyChord::SplitRight))
-                }
-                // Ctrl/Cmd+Shift+F is retained-history Find (terminal-ux). The
-                // files dock moved to Ctrl/Cmd+Shift+O so the chords do not collide.
-                // Ignored-only, like the other viewport chords: a focused text
-                // field, including the Find input, owns its keys.
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if status == event::Status::Ignored
-                        && modifiers.command()
-                        && modifiers.shift()
-                        && matches!(key.as_ref(), keyboard::Key::Character("f" | "F")) =>
-                {
-                    Some(Message::KeyChord(KeyChord::Find))
-                }
-                // Plain Ctrl+F (Cmd+F on macOS) is the primary Find chord.
-                // This closure cannot read app state, so off macOS it emits
-                // FindOrForward and `update` decides: alt-screen programs
-                // (vim, less, htop) still get 0x06, otherwise Find opens.
-                // Returning this message instead of Message::Event is what
-                // keeps the key off the ordinary KeyPressed path, so it is
-                // delivered exactly once. On macOS `command()` is Cmd, which
-                // never reaches a PTY as a control byte, so Cmd+F opens Find
-                // unconditionally and Ctrl+F still falls through to the PTY.
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if status == event::Status::Ignored
-                        && modifiers.command()
-                        && !modifiers.shift()
-                        && !modifiers.alt()
-                        && matches!(key.as_ref(), keyboard::Key::Character("f" | "F")) =>
-                {
-                    Some(if cfg!(target_os = "macos") {
-                        Message::KeyChord(KeyChord::Find)
-                    } else {
-                        Message::FindOrForward(event)
-                    })
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if status == event::Status::Ignored
-                        && modifiers.command()
-                        && modifiers.shift()
-                        && matches!(key.as_ref(), keyboard::Key::Character("o" | "O")) =>
-                {
-                    Some(Message::KeyChord(KeyChord::ToggleFiles))
-                }
-                iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if status == event::Status::Ignored
-                        && modifiers.command()
-                        && modifiers.shift()
-                        && matches!(key.as_ref(), keyboard::Key::Character("j" | "J")) =>
-                {
-                    Some(Message::KeyChord(KeyChord::AuxiliaryShell))
-                }
-                iced::Event::Window(iced::window::Event::FileDropped(_)) => {
-                    Some(Message::Event(event))
-                }
-                iced::Event::Keyboard(_) if status == event::Status::Ignored => {
-                    Some(Message::Event(event))
-                }
+            // Same ordering for the remote editor: a click elsewhere (a Filer
+            // button, the menu bar) unfocuses it without an editor action.
+            event::listen_with(|event, _, _| match event {
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                    iced::mouse::Button::Left,
+                )) => Some(Message::RemoteEditorFocusProbe),
                 _ => None,
             }),
+            iced::window::resize_events().map(|(_, size)| Message::WindowResized(size)),
+            iced::window::close_requests().map(|_| Message::Exit),
+            event::listen_with(route_runtime_event),
             Subscription::run(pty_bridge),
             Subscription::run(transfer_bridge),
             Subscription::run(frame_bridge),
@@ -3651,6 +3732,8 @@ enum Message {
     FindClose,
     FindFocusProbe,
     FindFocusSynced(bool),
+    RemoteEditorFocusProbe,
+    RemoteEditorFocusSynced(bool),
     /// Start the next queued opted-in forward of the start-up pass.
     TunnelAutoStartNext,
     FilesRequestEditExternal,
@@ -4852,6 +4935,11 @@ struct App {
     active: usize,
     files: FilesState,
     remote_editor: Option<RemoteEditorState>,
+    /// True while the remote-file `text_editor` holds keyboard focus: set by
+    /// a click or edit inside it, cleared by a terminal click, pane focus,
+    /// tab switch, hiding the Filer, Escape, and synced from the widget
+    /// after every left click (`RemoteEditorFocusProbe`).
+    remote_editor_focused: bool,
     /// True while the Sender dock editor owns keyboard input (cleared on pane focus).
     sender_focused: bool,
     snippets_path: PathBuf,
@@ -4909,9 +4997,20 @@ struct App {
     /// `process_command` never fires. Must not change write behaviour.
     #[cfg(test)]
     pty_write_log: Vec<(u64, Vec<u8>)>,
+    /// Observation only, like `pty_write_log`: `Debug` of every non-write
+    /// backend command (selection, scroll, mouse report) per terminal id.
+    #[cfg(test)]
+    backend_command_log: Vec<(u64, String)>,
+    /// Observation only: target terminal id of every clipboard read that
+    /// `RequestPaste` started. Unit tests cannot run the returned task.
+    #[cfg(test)]
+    clipboard_read_log: Vec<u64>,
     /// Replaces the focused pane's terminal mode reads; see `FakeFocusedModes`.
     #[cfg(test)]
     fake_focused_modes: Option<FakeFocusedModes>,
+    /// Replaces `ShortcutPlatform::CURRENT` for keyboard routing tests.
+    #[cfg(test)]
+    fake_shortcut_platform: Option<ShortcutPlatform>,
     /// Explorer (local) column. Independent of the Filer sort.
     local_file_sort: FileSortColumn,
     local_file_sort_ascending: bool,
@@ -4929,6 +5028,9 @@ struct App {
     /// opens it, then this is cleared so one double-click gesture cannot
     /// open twice. A right-click clears it.
     session_click: Option<(Instant, String)>,
+    /// Last left press that started a local terminal selection; classifies
+    /// the next press as a word or line double-click (`terminal_click_kind`).
+    terminal_click: Option<TerminalClick>,
     /// Group names whose session rows are hidden. Not written to UI state.
     /// A non-empty filter still shows matching rows inside a collapsed group.
     collapsed_groups: HashSet<String>,
@@ -5090,6 +5192,7 @@ impl App {
             active: 0,
             files: FilesState::new(),
             remote_editor: None,
+            remote_editor_focused: false,
             sender_focused: false,
             snippets_path,
             snippets,
@@ -5140,7 +5243,13 @@ impl App {
             #[cfg(test)]
             pty_write_log: Vec::new(),
             #[cfg(test)]
+            backend_command_log: Vec::new(),
+            #[cfg(test)]
+            clipboard_read_log: Vec::new(),
+            #[cfg(test)]
             fake_focused_modes: None,
+            #[cfg(test)]
+            fake_shortcut_platform: None,
             local_file_sort: FileSortColumn::Name,
             local_file_sort_ascending: true,
             remote_file_sort: FileSortColumn::Name,
@@ -5148,6 +5257,7 @@ impl App {
             selected_profile: None,
             selected_profile_key: None,
             session_click: None,
+            terminal_click: None,
             collapsed_groups: HashSet::new(),
             last_pointer: iced::Point::ORIGIN,
             context_menu: None,
@@ -5530,11 +5640,42 @@ impl App {
             .is_some_and(|editor| self.active_session_matches(&editor.session_key))
     }
 
+    /// The remote editor owns the keyboard only while its widget is focused
+    /// and shown: an open draft alone does not, nor does the tab's pane focus.
+    fn remote_editor_owns_keyboard(&self) -> bool {
+        self.remote_editor_focused
+            && self.active_editor_is_visible()
+            && self.docks.is_visible(dock::Panel::Filer)
+    }
+
     fn active_pane_matches(&self, pane_id: pane_grid::Pane, id: u64) -> bool {
         self.tabs
             .get(self.active)
             .and_then(|tab| tab.panes.get(pane_id))
             .is_some_and(|pane| pane.id == id && !pane.exited)
+    }
+
+    /// The backend's `content_generation` for terminal `id`; `None` while
+    /// the pane has no backend.
+    fn terminal_content_generation(&self, id: u64) -> Option<u64> {
+        self.tabs
+            .iter()
+            .flat_map(|tab| tab.panes.iter())
+            .find(|(_, pane)| pane.id == id)
+            .and_then(|(_, pane)| pane.terminal.as_ref())
+            .map(terminal_core::TerminalBackend::content_generation)
+    }
+
+    /// Grid cell of text-area pixel (x, y) in the active tab's `pane_id`.
+    fn terminal_cell_at(&self, pane_id: pane_grid::Pane, x: f32, y: f32) -> (i32, i32) {
+        let (width, height) = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| tab.panes.get(pane_id))
+            .map_or((TERMINAL_CELL_WIDTH, TERMINAL_CELL_HEIGHT), |pane| {
+                pane.cell_size
+            });
+        ((x / width).floor() as i32, (y / height).floor() as i32)
     }
 
     fn active_terminal_matches(&self, id: u64) -> bool {
@@ -5543,6 +5684,14 @@ impl App {
                 .iter()
                 .any(|(_, pane)| pane.id == id && !pane.exited)
         })
+    }
+
+    fn shortcut_platform(&self) -> ShortcutPlatform {
+        #[cfg(test)]
+        if let Some(platform) = self.fake_shortcut_platform {
+            return platform;
+        }
+        ShortcutPlatform::CURRENT
     }
 
     fn focused_terminal_id(&self) -> Option<u64> {
@@ -5673,6 +5822,8 @@ impl App {
         #[cfg(test)]
         if let terminal_core::BackendCommand::Write(bytes) = &command {
             self.pty_write_log.push((id, bytes.clone()));
+        } else {
+            self.backend_command_log.push((id, format!("{command:?}")));
         }
         // Enforce the mode at the single PTY write boundary, including
         // synchronized input, delayed clipboard callbacks and tool commands.
@@ -5834,6 +5985,10 @@ impl App {
         self.sender_focused = false;
         if index < self.tabs.len() {
             if self.active != index {
+                // The editor is rebuilt for the new tab without widget
+                // focus. A same-index or invalid select switches nothing,
+                // so a focused editor keeps its focus.
+                self.remote_editor_focused = false;
                 self.close_find_strip();
                 self.tools.sync.set_armed(false);
             }
@@ -7722,6 +7877,7 @@ impl App {
                             .unwrap_or_default();
                         let id = self.next_remote_editor_id;
                         self.next_remote_editor_id = self.next_remote_editor_id.saturating_add(1);
+                        self.remote_editor_focused = false;
                         self.remote_editor = Some(RemoteEditorState {
                             id,
                             session,
@@ -7745,6 +7901,12 @@ impl App {
             Message::RemoteEditorAction(action) => {
                 if !self.active_editor_is_visible() {
                     return Task::none();
+                }
+                // A click focuses the widget; edits, moves and drags arrive
+                // only while it is focused. A wheel scroll over it does not
+                // take focus.
+                if !matches!(action, text_editor::Action::Scroll { .. }) {
+                    self.remote_editor_focused = true;
                 }
                 if let Some(editor) = self.remote_editor.as_mut() {
                     // Saving holds the mutex through network I/O. Never wait for it
@@ -8174,6 +8336,8 @@ impl App {
                     return Task::none();
                 };
                 let targets = self.paste_targets(id);
+                #[cfg(test)]
+                self.clipboard_read_log.push(id);
                 return iced::clipboard::read()
                     .map(move |contents| Message::ClipboardRead(id, targets.clone(), contents));
             }
@@ -8282,17 +8446,49 @@ impl App {
                     return Task::none();
                 }
                 trace_terminal_click_started(id);
+                // The click outside the remote editor unfocused it.
+                self.remote_editor_focused = false;
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.focus = pane_id;
                 }
-                if self.command_terminal(
+                let now = Instant::now();
+                let cell = self.terminal_cell_at(pane_id, x, y);
+                let generation = self.terminal_content_generation(id);
+                let kind = terminal_click_kind(
+                    self.terminal_click.as_ref(),
+                    pane_id,
                     id,
-                    terminal_core::BackendCommand::SelectStart(
-                        terminal_core::SelectionType::Simple,
+                    cell,
+                    generation,
+                    now,
+                );
+                self.terminal_click = Some(TerminalClick {
+                    pane: pane_id,
+                    id,
+                    cell,
+                    x,
+                    generation,
+                    at: now,
+                    kind,
+                });
+                let command = match kind {
+                    TerminalClickKind::Word => terminal_core::BackendCommand::SelectStart(
+                        terminal_core::SelectionType::Semantic,
                         x,
                         y,
                     ),
-                ) {
+                    TerminalClickKind::Line => {
+                        terminal_core::BackendCommand::SelectWordThenLine(x, y)
+                    }
+                    TerminalClickKind::Plain | TerminalClickKind::PlainAfterWord => {
+                        terminal_core::BackendCommand::SelectStart(
+                            terminal_core::SelectionType::Simple,
+                            x,
+                            y,
+                        )
+                    }
+                };
+                if self.command_terminal(id, command) {
                     return self.defer_terminal_refresh(id);
                 }
             }
@@ -8313,6 +8509,18 @@ impl App {
                 if !self.active_terminal_matches(id) {
                     return Task::none();
                 }
+                // A press that moved to another cell is a drag, not a click:
+                // it cannot be half of a word or line double-click. Neither
+                // can a plain press the backend turned into a one-glyph
+                // selection by moving it horizontally inside its cell.
+                if let Some(click) = self.terminal_click
+                    && click.id == id
+                    && (click.cell != self.terminal_cell_at(click.pane, x, y)
+                        || (click.kind.starts_simple_selection()
+                            && terminal_core::single_glyph_drag_moved(click.x, x)))
+                {
+                    self.terminal_click = None;
+                }
                 if self.command_terminal(id, terminal_core::BackendCommand::SelectUpdate(x, y)) {
                     return self.defer_terminal_refresh(id);
                 }
@@ -8321,6 +8529,9 @@ impl App {
                 if self.local_navigation.contains(&id) || !self.active_pane_matches(pane_id, id) {
                     return Task::none();
                 }
+                // A click the remote application received ends any local
+                // word/line double-click sequence.
+                self.terminal_click = None;
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.focus = pane_id;
                 }
@@ -8485,6 +8696,7 @@ impl App {
             Message::Focus(pane) => {
                 self.sender_focused = false;
                 self.find_focused = false;
+                self.remote_editor_focused = false;
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.focus = pane;
                 }
@@ -8812,25 +9024,41 @@ impl App {
                     keyboard::Key::Character("p") if modifiers.command() && modifiers.shift() => {
                         return self.update(Message::Commands);
                     }
-                    keyboard::Key::Character("c")
-                        if (cfg!(target_os = "macos") && modifiers.macos_command())
-                            || (!cfg!(target_os = "macos")
-                                && modifiers.control()
-                                && modifiers.shift()) =>
-                    {
+                    _ => {}
+                }
+                // Keys a focused widget Captured never get here
+                // (`route_runtime_event` forwards Ignored keys only), and
+                // menus, dialogs, Find and the privacy curtain returned above.
+                // Sender and the remote file editor do not return above:
+                // their text_editors capture the chords they bind or type,
+                // but have no Alt+V binding and ignore a key without text, so
+                // a chord can arrive here while either owns the keyboard. The
+                // remote editor owns it only while its text_editor has
+                // keyboard focus and is shown for the active session; an open
+                // draft alone (another session's, or this session's after a
+                // terminal click or with the Filer closed) must not block the
+                // terminal. Drop an owned chord rather than act on the
+                // terminal. A claimed chord never falls through to PTY bytes.
+                // Paste still goes through RequestPaste and its multiline/NUL
+                // guard.
+                // text_editor's Escape (Unfocus) is not captured and arrives
+                // here; the editor no longer owns the keyboard.
+                if key.as_ref() == keyboard::Key::Named(Named::Escape) {
+                    self.remote_editor_focused = false;
+                }
+                let keyboard_owned = self.sender_focused || self.remote_editor_owns_keyboard();
+                match terminal_clipboard_chord(&key, modifiers, self.shortcut_platform()) {
+                    Some(_) if keyboard_owned => return Task::none(),
+                    Some(TerminalClipboardChord::Copy) => {
                         if let Some(id) = self.focused_terminal_id() {
                             return self.update(Message::CopySelection(id));
                         }
+                        return Task::none();
                     }
-                    keyboard::Key::Character("v")
-                        if (cfg!(target_os = "macos") && modifiers.macos_command())
-                            || (!cfg!(target_os = "macos")
-                                && modifiers.control()
-                                && modifiers.shift()) =>
-                    {
+                    Some(TerminalClipboardChord::Paste) => {
                         return self.update(Message::RequestPaste);
                     }
-                    _ => {}
+                    None => {}
                 }
 
                 if let Some(id) = self.focused_terminal_id()
@@ -8875,6 +9103,9 @@ impl App {
                 if !self.docks.is_visible(dock::Panel::Sender) {
                     self.sender_focused = false;
                 }
+                if !self.docks.is_visible(dock::Panel::Filer) {
+                    self.remote_editor_focused = false;
+                }
                 self.save_ui_state();
                 if !was_open && self.files_open() {
                     return self.files_became_visible();
@@ -8885,6 +9116,10 @@ impl App {
                 self.docks.close(panel);
                 if !self.docks.is_visible(dock::Panel::Sender) {
                     self.sender_focused = false;
+                }
+                // DockClose keeps the draft but drops the editor widget.
+                if !self.docks.is_visible(dock::Panel::Filer) {
+                    self.remote_editor_focused = false;
                 }
                 self.save_ui_state();
             }
@@ -8897,6 +9132,9 @@ impl App {
                 self.docks.fit_to_window(self.window_size.width);
                 if !self.docks.is_visible(dock::Panel::Sender) {
                     self.sender_focused = false;
+                }
+                if !self.docks.is_visible(dock::Panel::Filer) {
+                    self.remote_editor_focused = false;
                 }
                 self.save_ui_state();
                 if !was_open && self.files_open() {
@@ -8920,6 +9158,9 @@ impl App {
                 if !self.docks.is_visible(dock::Panel::Sender) {
                     self.sender_focused = false;
                 }
+                if !self.docks.is_visible(dock::Panel::Filer) {
+                    self.remote_editor_focused = false;
+                }
                 self.save_ui_state();
                 if !was_open && self.files_open() {
                     return self.files_became_visible();
@@ -8931,6 +9172,9 @@ impl App {
                 self.docks.toggle_collapsed(area);
                 if !self.docks.is_visible(dock::Panel::Sender) {
                     self.sender_focused = false;
+                }
+                if !self.docks.is_visible(dock::Panel::Filer) {
+                    self.remote_editor_focused = false;
                 }
                 self.save_ui_state();
                 if !was_open && self.files_open() {
@@ -8990,6 +9234,9 @@ impl App {
                 self.docks.fit_to_window(self.window_size.width);
                 if !self.docks.is_visible(dock::Panel::Sender) {
                     self.sender_focused = false;
+                }
+                if !self.docks.is_visible(dock::Panel::Filer) {
+                    self.remote_editor_focused = false;
                 }
                 self.save_ui_state();
                 if !was_open && self.files_open() {
@@ -9206,6 +9453,16 @@ impl App {
                 if self.find_focused {
                     self.sender_focused = false;
                 }
+            }
+            Message::RemoteEditorFocusProbe => {
+                if self.remote_editor.is_some() {
+                    return operation::is_focused(REMOTE_EDITOR_ID)
+                        .map(Message::RemoteEditorFocusSynced);
+                }
+                self.remote_editor_focused = false;
+            }
+            Message::RemoteEditorFocusSynced(focused) => {
+                self.remote_editor_focused = focused && self.remote_editor.is_some();
             }
             Message::FilesRequestEditExternal => return self.request_external_edit(),
             Message::ExternalEditOpened {
@@ -10636,6 +10893,7 @@ impl App {
                             .spacing(8)
                             .align_y(iced::Center),
                             text_editor(&editor.content)
+                                .id(REMOTE_EDITOR_ID)
                                 .on_action(Message::RemoteEditorAction)
                                 .font(Font::MONOSPACE)
                                 .height(220),
@@ -13034,6 +13292,78 @@ fn session_double_click(previous: Instant, now: Instant) -> bool {
     now.saturating_duration_since(previous) <= SESSION_DOUBLE_CLICK
 }
 
+/// A left press on a terminal canvas that started a local selection.
+#[derive(Debug, Clone, Copy)]
+struct TerminalClick {
+    pane: pane_grid::Pane,
+    id: u64,
+    cell: (i32, i32),
+    /// Text-area x of the press, as sent with `SelectStart`.
+    x: f32,
+    /// Backend `content_generation` at the press. Output or a resize since
+    /// a word double-click ends its promotion to the line.
+    generation: Option<u64>,
+    at: Instant,
+    kind: TerminalClickKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalClickKind {
+    /// Plain press: drag or click selection (`SelectionType::Simple`).
+    Plain,
+    /// Second press of a double-click: select the word.
+    Word,
+    /// First press after a word or line double-click in the same pane; plain,
+    /// but a quick second press on the same cell asks for the line.
+    PlainAfterWord,
+    /// Second press of a repeated double-click: the line when it hits the
+    /// word selected before (the backend checks), otherwise the word. The
+    /// app does not know which; the backend remembers a fallback word (and
+    /// forgets the word after a line), so the next double-click asks again.
+    Line,
+}
+
+impl TerminalClickKind {
+    /// The press started a `SelectionType::Simple` drag selection, the only
+    /// kind the backend's one-glyph drag threshold applies to.
+    fn starts_simple_selection(self) -> bool {
+        matches!(self, Self::Plain | Self::PlainAfterWord)
+    }
+}
+
+/// Classify a left press at `cell` of terminal `id` in `pane`. Two presses on
+/// the same cell within the session-list window (400 ms) are a double-click;
+/// one after a plain press selects the word, one after a word or line
+/// double-click (with any pause between the two pairs) requests the line,
+/// which the backend grants only on the word it selected last. Four presses,
+/// not three: the third press is a plain click and clears the word.
+/// Output or a resize since the previous press (`generation` differs) ends
+/// the promotion: the word under the pointer may not be the one selected,
+/// so the pair is a plain word double-click again.
+fn terminal_click_kind(
+    previous: Option<&TerminalClick>,
+    pane: pane_grid::Pane,
+    id: u64,
+    cell: (i32, i32),
+    generation: Option<u64>,
+    now: Instant,
+) -> TerminalClickKind {
+    let Some(previous) = previous.filter(|click| click.pane == pane && click.id == id) else {
+        return TerminalClickKind::Plain;
+    };
+    let double = previous.cell == cell && session_double_click(previous.at, now);
+    let same_content = previous.generation == generation;
+    match previous.kind {
+        TerminalClickKind::Plain if double => TerminalClickKind::Word,
+        TerminalClickKind::PlainAfterWord if double && same_content => TerminalClickKind::Line,
+        TerminalClickKind::PlainAfterWord if double => TerminalClickKind::Word,
+        TerminalClickKind::Word | TerminalClickKind::Line if same_content => {
+            TerminalClickKind::PlainAfterWord
+        }
+        _ => TerminalClickKind::Plain,
+    }
+}
+
 /// Collapsed groups hide their rows only while the filter is empty.
 /// A query that matched a session (the caller already filtered) shows it.
 fn session_group_hides_rows(collapsed: bool, query: &str) -> bool {
@@ -15069,6 +15399,703 @@ mod tests {
         assert!(app.active_pane_matches(focus_before, new_id));
     }
 
+    fn app_with_one_terminal(tag: &str) -> (App, pane_grid::Pane, u64) {
+        let path = std::env::temp_dir().join(format!(
+            "inspirum-iced-{tag}-{}-nonexistent.json",
+            std::process::id()
+        ));
+        let mut app = App::boot(path, None);
+        let profile = Session {
+            name: "test".into(),
+            host: "example.invalid".into(),
+            ..Session::default()
+        };
+        let pane = app.new_terminal_pane(profile.clone());
+        let id = pane.id;
+        app.tabs.push(Workspace::new(profile, pane));
+        app.active = 0;
+        let pane_id = *app.tabs[0].panes.iter().next().unwrap().0;
+        (app, pane_id, id)
+    }
+
+    /// Feed mouse events through the real `TerminalCanvas` handler at
+    /// canvas-local points, then every message it publishes into
+    /// `App::update`, exactly as Iced would deliver them.
+    fn drive_terminal_canvas(
+        app: &mut App,
+        state: &mut TerminalCanvasState,
+        target: (pane_grid::Pane, u64),
+        mode: terminal_core::TerminalMode,
+        events: &[(mouse::Event, iced::Point)],
+    ) {
+        use iced::widget::canvas::Program;
+        let snapshot = terminal_core::DisplaySnapshot {
+            rows: 24,
+            columns: 80,
+            background: [0, 0, 0],
+            row_ranges: vec![(0, 0); 24],
+            cells: Vec::new(),
+        };
+        let canvas = TerminalCanvas {
+            focused: true,
+            remote_key_mode: false,
+            pane: target.0,
+            id: target.1,
+            generation: 0,
+            terminal_mode: mode,
+            snapshot: &snapshot,
+            appearance: crate::appearance::TerminalAppearance::default(),
+        };
+        let bounds = iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(800.0, 400.0));
+        for (event, point) in events {
+            let cursor = mouse::Cursor::Available(*point);
+            let action = canvas.update(state, &iced::Event::Mouse(*event), bounds, cursor);
+            if let Some((Some(message), _, _)) = action.map(canvas::Action::into_inner) {
+                let _ = app.update(message);
+            }
+        }
+    }
+
+    fn left_click(point: iced::Point) -> [(mouse::Event, iced::Point); 2] {
+        [
+            (mouse::Event::ButtonPressed(mouse::Button::Left), point),
+            (mouse::Event::ButtonReleased(mouse::Button::Left), point),
+        ]
+    }
+
+    /// Canvas-local point inside terminal cell (`column`, `row`).
+    fn terminal_cell_point(column: usize, row: usize) -> iced::Point {
+        iced::Point::new(
+            TERMINAL_TEXT_INSET.x + (column as f32 + 0.4) * TERMINAL_CELL_WIDTH,
+            TERMINAL_TEXT_INSET.y + (row as f32 + 0.5) * TERMINAL_CELL_HEIGHT,
+        )
+    }
+
+    /// Selection starts that reached the backend boundary for `id`:
+    /// "simple" (plain press), "word" (double-click) or "word-then-line"
+    /// (repeated double-click; the backend promotes it to the line only
+    /// when it lands on the word the previous double-click selected).
+    fn selection_starts(app: &App, id: u64) -> Vec<&'static str> {
+        app.backend_command_log
+            .iter()
+            .filter(|(target, _)| *target == id)
+            .filter_map(|(_, command)| {
+                if command.starts_with("SelectStart(Simple") {
+                    Some("simple")
+                } else if command.starts_with("SelectStart(Semantic") {
+                    Some("word")
+                } else if command.starts_with("SelectWordThenLine") {
+                    Some("word-then-line")
+                } else if command.starts_with("SelectStart") {
+                    Some("other")
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn double_click_selects_word_and_repeated_double_click_requests_its_line() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line");
+        let mut state = TerminalCanvasState::default();
+        let word = terminal_cell_point(5, 1);
+        for _ in 0..4 {
+            drive_terminal_canvas(
+                &mut app,
+                &mut state,
+                (pane, id),
+                terminal_core::TerminalMode::empty(),
+                &left_click(word),
+            );
+        }
+        assert_eq!(
+            selection_starts(&app, id),
+            ["simple", "word", "simple", "word-then-line"]
+        );
+    }
+
+    fn click_n(
+        app: &mut App,
+        state: &mut TerminalCanvasState,
+        target: (pane_grid::Pane, u64),
+        point: iced::Point,
+        times: usize,
+    ) {
+        for _ in 0..times {
+            drive_terminal_canvas(
+                app,
+                state,
+                target,
+                terminal_core::TerminalMode::empty(),
+                &left_click(point),
+            );
+        }
+    }
+
+    /// Pretend the last terminal press happened `ago` earlier.
+    fn age_terminal_click(app: &mut App, ago: Duration) {
+        let click = app.terminal_click.as_mut().expect("a terminal press");
+        click.at = click.at.checked_sub(ago).expect("instant in range");
+    }
+
+    #[test]
+    fn word_double_click_may_pause_before_the_line_double_click() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line-pause");
+        let mut state = TerminalCanvasState::default();
+        let word = terminal_cell_point(5, 1);
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        // Reading the selected word before double-clicking it again is fine.
+        age_terminal_click(&mut app, Duration::from_secs(5));
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        assert_eq!(
+            selection_starts(&app, id),
+            ["simple", "word", "simple", "word-then-line"]
+        );
+    }
+
+    #[test]
+    fn slow_or_moved_presses_are_not_double_clicks() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line-slow");
+        let mut state = TerminalCanvasState::default();
+        let word = terminal_cell_point(5, 1);
+        // Second press after the 400 ms window: two plain clicks.
+        click_n(&mut app, &mut state, (pane, id), word, 1);
+        age_terminal_click(&mut app, Duration::from_millis(450));
+        click_n(&mut app, &mut state, (pane, id), word, 1);
+        // Second press on a different cell: plain as well.
+        click_n(
+            &mut app,
+            &mut state,
+            (pane, id),
+            terminal_cell_point(9, 1),
+            1,
+        );
+        // Word, then a third press, then a fourth press too late: plain.
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        click_n(&mut app, &mut state, (pane, id), word, 1);
+        age_terminal_click(&mut app, Duration::from_millis(450));
+        click_n(&mut app, &mut state, (pane, id), word, 1);
+        assert_eq!(
+            selection_starts(&app, id),
+            [
+                "simple", "simple", "simple", "simple", "word", "simple", "simple"
+            ]
+        );
+    }
+
+    #[test]
+    fn triple_click_does_not_select_the_line_and_line_ends_the_sequence() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line-triple");
+        let mut state = TerminalCanvasState::default();
+        let word = terminal_cell_point(5, 1);
+        click_n(&mut app, &mut state, (pane, id), word, 6);
+        // The sixth press asks for the line again; after a line the backend
+        // has no remembered word, so it selects the word (see
+        // `repeated_double_click_selects_the_logical_line_of_the_same_word`).
+        assert_eq!(
+            selection_starts(&app, id),
+            [
+                "simple",
+                "word",
+                "simple",
+                "word-then-line",
+                "simple",
+                "word-then-line"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drag_is_never_half_of_a_word_or_line_double_click() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line-drag");
+        let mut state = TerminalCanvasState::default();
+        let word = terminal_cell_point(5, 1);
+        let drag = |from: iced::Point, to: iced::Point| {
+            [
+                (mouse::Event::ButtonPressed(mouse::Button::Left), from),
+                (mouse::Event::CursorMoved { position: to }, to),
+                (mouse::Event::ButtonReleased(mouse::Button::Left), to),
+            ]
+        };
+        let empty = terminal_core::TerminalMode::empty();
+        // Drag, then press the drag's start cell: plain, not a word.
+        drive_terminal_canvas(
+            &mut app,
+            &mut state,
+            (pane, id),
+            empty,
+            &drag(word, terminal_cell_point(12, 1)),
+        );
+        click_n(&mut app, &mut state, (pane, id), word, 1);
+        // Word double-click, then a drag: the next double-click is a word again.
+        age_terminal_click(&mut app, Duration::from_millis(450));
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        drive_terminal_canvas(
+            &mut app,
+            &mut state,
+            (pane, id),
+            empty,
+            &drag(word, terminal_cell_point(12, 1)),
+        );
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        assert_eq!(
+            selection_starts(&app, id),
+            [
+                "simple", "simple", "simple", "word", "simple", "simple", "word"
+            ]
+        );
+        // The drag itself still reaches the backend as a Simple selection
+        // followed by updates.
+        assert!(
+            app.backend_command_log
+                .iter()
+                .any(|(target, command)| *target == id && command.starts_with("SelectUpdate"))
+        );
+    }
+
+    #[test]
+    fn a_one_glyph_drag_released_inside_its_cell_is_not_half_of_a_double_click() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line-glyph-drag");
+        let mut state = TerminalCanvasState::default();
+        let empty = terminal_core::TerminalMode::empty();
+        let press = terminal_cell_point(5, 1);
+        let nudged = |dx: f32| iced::Point::new(press.x + dx, press.y);
+        let text_x = |point: iced::Point| point.x - TERMINAL_TEXT_INSET.x;
+        assert_eq!(
+            app.terminal_cell_at(pane, text_x(nudged(3.0)), press.y),
+            app.terminal_cell_at(pane, text_x(press), press.y),
+            "the 3 px release must stay in the pressed cell"
+        );
+        // Intra-cell moves are coalesced by the canvas, so the release is
+        // the update that carries the 3 px: the backend selects the glyph
+        // (`SINGLE_GLYPH_DRAG_THRESHOLD_PX`), and the next quick press on
+        // that cell is a plain click, not a word.
+        let glyph_drag = [
+            (mouse::Event::ButtonPressed(mouse::Button::Left), press),
+            (
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+                nudged(3.0),
+            ),
+        ];
+        drive_terminal_canvas(&mut app, &mut state, (pane, id), empty, &glyph_drag);
+        click_n(&mut app, &mut state, (pane, id), press, 1);
+        // Jitter under the threshold selects nothing and still double-clicks.
+        age_terminal_click(&mut app, Duration::from_millis(450));
+        let jitter = [
+            (mouse::Event::ButtonPressed(mouse::Button::Left), press),
+            (
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+                nudged(2.5),
+            ),
+        ];
+        drive_terminal_canvas(&mut app, &mut state, (pane, id), empty, &jitter);
+        click_n(&mut app, &mut state, (pane, id), press, 1);
+        assert_eq!(
+            selection_starts(&app, id),
+            ["simple", "simple", "simple", "word"]
+        );
+    }
+
+    #[test]
+    fn remote_mouse_mode_and_other_panes_end_the_word_line_sequence() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line-remote");
+        let mut state = TerminalCanvasState::default();
+        let word = terminal_cell_point(5, 1);
+        // Remote mouse mode: presses go to the remote app, no local selection.
+        for _ in 0..4 {
+            drive_terminal_canvas(
+                &mut app,
+                &mut state,
+                (pane, id),
+                terminal_core::TerminalMode::MOUSE_MODE,
+                &left_click(word),
+            );
+        }
+        assert!(selection_starts(&app, id).is_empty());
+        assert!(
+            app.backend_command_log
+                .iter()
+                .any(|(target, command)| *target == id && command.starts_with("MouseReportAt"))
+        );
+
+        // Word double-click, a remote press, then a double-click: a word.
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        drive_terminal_canvas(
+            &mut app,
+            &mut state,
+            (pane, id),
+            terminal_core::TerminalMode::MOUSE_MODE,
+            &left_click(word),
+        );
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+
+        // Word double-click, a press in another pane, then a double-click.
+        let other = app.new_terminal_pane(app.tabs[0].profile.clone());
+        let other_id = other.id;
+        let (other_pane, _) = app.tabs[0]
+            .panes
+            .split(pane_grid::Axis::Vertical, pane, other)
+            .expect("split");
+        let mut other_state = TerminalCanvasState::default();
+        click_n(&mut app, &mut other_state, (other_pane, other_id), word, 1);
+        click_n(&mut app, &mut state, (pane, id), word, 2);
+        assert_eq!(
+            selection_starts(&app, id),
+            ["simple", "word", "simple", "word", "simple", "word"]
+        );
+        assert_eq!(selection_starts(&app, other_id), ["simple"]);
+    }
+
+    #[test]
+    fn repeated_double_click_selects_the_logical_line_of_the_same_word() {
+        use terminal_core::ClickProbe::{Simple, Word, WordThenLine};
+        let size = drag_test_size();
+        let line = "ls /var/log/messages here";
+        let at = |column| drag_xy(column, 0.4, 0);
+        let word = |column| Word(at(column).0, at(column).1);
+        let plain = |column| Simple(at(column).0, at(column).1);
+        let promote = |column| WordThenLine(at(column).0, at(column).1);
+        let probe = |clicks: &[terminal_core::ClickProbe]| {
+            terminal_core::probe_click_selection(&size, &[line, "next"], clicks)
+        };
+        assert_eq!(probe(&[word(12)]), "/var/log/messages");
+        // Any cell of the selected word promotes; the copied line has no
+        // trailing newline, so pasting it never presses Enter.
+        assert_eq!(probe(&[word(12), plain(5), promote(5)]), line);
+        assert_eq!(probe(&[word(12), plain(19), promote(19)]), line);
+        // A different word, or no word double-click before: just the word.
+        assert_eq!(probe(&[word(12), plain(22), promote(22)]), "here");
+        assert_eq!(probe(&[plain(0), promote(0)]), "ls");
+        // A third repeat after the line starts over with the word.
+        assert_eq!(
+            probe(&[word(0), plain(0), promote(0), plain(0), promote(0)]),
+            "ls"
+        );
+    }
+
+    #[test]
+    fn double_click_on_another_word_then_again_selects_that_words_line() {
+        // App and backend together: the presses go through the canvas, and
+        // the selection starts they produce run through the backend's
+        // selection code at the pressed cells.
+        use terminal_core::ClickProbe::{Simple, Word, WordThenLine};
+        let (mut app, pane, id) = app_with_one_terminal("word-line-other-word");
+        let mut state = TerminalCanvasState::default();
+        let line = "alpha beta";
+        let (alpha, beta) = (1, 7);
+        let columns = [alpha, alpha, beta, beta, beta, beta];
+        for &column in &columns[..2] {
+            click_n(
+                &mut app,
+                &mut state,
+                (pane, id),
+                terminal_cell_point(column, 0),
+                1,
+            );
+        }
+        // The second double-click lands on another word: the backend selects
+        // beta, not the line. Double-clicking beta again selects its line.
+        age_terminal_click(&mut app, Duration::from_secs(1));
+        for &column in &columns[2..] {
+            click_n(
+                &mut app,
+                &mut state,
+                (pane, id),
+                terminal_cell_point(column, 0),
+                1,
+            );
+        }
+        let starts = selection_starts(&app, id);
+        assert_eq!(starts.len(), columns.len(), "{starts:?}");
+        let clicks: Vec<_> = starts
+            .iter()
+            .zip(columns)
+            .map(|(start, column)| {
+                let (x, y) = drag_xy(column, 0.4, 0);
+                match *start {
+                    "simple" => Simple(x, y),
+                    "word" => Word(x, y),
+                    "word-then-line" => WordThenLine(x, y),
+                    other => panic!("unexpected selection start {other}"),
+                }
+            })
+            .collect();
+        let size = drag_test_size();
+        let probe = |count: usize| {
+            terminal_core::probe_click_selection(&size, &[line, "next"], &clicks[..count])
+        };
+        assert_eq!(probe(2), "alpha");
+        assert_eq!(probe(4), "beta", "{starts:?}");
+        assert_eq!(probe(6), line, "{starts:?}");
+    }
+
+    #[test]
+    fn line_double_click_takes_every_wrapped_row_of_the_logical_line() {
+        use terminal_core::ClickProbe::{Simple, Word, WordThenLine};
+        let size = terminal_core::TerminalSize::for_layout(
+            terminal_core::Size::new(10.0 * DRAG_CELL_W, 4.0 * DRAG_CELL_H),
+            terminal_core::Size::new(DRAG_CELL_W, DRAG_CELL_H),
+        )
+        .expect("grid");
+        let (x, y) = drag_xy(2, 0.4, 1);
+        let text = terminal_core::probe_click_selection(
+            &size,
+            &["before", "abcdefghij klmno", "after"],
+            &[Word(x, y), Simple(x, y), WordThenLine(x, y)],
+        );
+        assert_eq!(text, "abcdefghij klmno");
+    }
+
+    /// Visible rows of a real backend, trailing blanks trimmed.
+    #[cfg(unix)]
+    fn stale_word_screen(backend: &mut terminal_core::TerminalBackend) -> Vec<String> {
+        let snapshot = backend.display_snapshot(&terminal_core::TerminalTheme::default());
+        let mut rows = vec![vec![' '; snapshot.columns]; snapshot.rows];
+        for cell in &snapshot.cells {
+            if let Some(slot) = rows
+                .get_mut(cell.row)
+                .and_then(|row| row.get_mut(cell.column))
+            {
+                *slot = cell.character;
+            }
+        }
+        rows.into_iter()
+            .map(|row| row.into_iter().collect::<String>().trim_end().to_owned())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn stale_word_backend(
+        app: &mut App,
+        pane: pane_grid::Pane,
+    ) -> &mut terminal_core::TerminalBackend {
+        app.tabs[0]
+            .panes
+            .get_mut(pane)
+            .and_then(|pane| pane.terminal.as_mut())
+            .expect("real backend")
+    }
+
+    #[cfg(unix)]
+    fn stale_word_wait(
+        app: &mut App,
+        pane: pane_grid::Pane,
+        what: &str,
+        ready: impl Fn(&[String]) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let screen = stale_word_screen(stale_word_backend(app, pane));
+            if ready(&screen) {
+                // Let the rest of the read (trailing blanks) reach the parser.
+                std::thread::sleep(Duration::from_millis(150));
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: screen {screen:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Double-click at `point` after a pause and return the copied selection.
+    #[cfg(unix)]
+    fn stale_word_double_click(
+        app: &mut App,
+        state: &mut TerminalCanvasState,
+        target: (pane_grid::Pane, u64),
+        point: iced::Point,
+    ) -> String {
+        if app.terminal_click.is_some() {
+            age_terminal_click(app, Duration::from_secs(1));
+        }
+        click_n(app, state, target, point, 2);
+        stale_word_backend(app, target.0).selectable_content()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_word_after_output_clear_or_resize_is_not_promoted_to_its_line() {
+        // A real shell on a real PTY. The prompt sits on the bottom row; each
+        // command scrolls (or clears) the screen and prints the same prompt
+        // at the same grid cells, so only the content changed under the
+        // remembered word, not its row and columns.
+        let (mut app, pane, id) = app_with_one_terminal("stale-word");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut backend = terminal_core::TerminalBackend::new(
+            id,
+            tx,
+            terminal_core::BackendSettings {
+                shell: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    concat!(
+                        "printf 'a\\nb\\nc\\nhost:~$ '; read l; ",
+                        "printf 'out\\nhost:~$ '; read l; ",
+                        "printf '\\033[2J\\033[4;1Hhost:~$ '; sleep 30"
+                    )
+                    .into(),
+                ],
+                working_directory: None,
+            },
+        )
+        .expect("local shell backend");
+        let cell = terminal_core::Size::new(TERMINAL_CELL_WIDTH, TERMINAL_CELL_HEIGHT);
+        backend.process_command(terminal_core::BackendCommand::Resize(
+            terminal_core::Size::new(40.0 * TERMINAL_CELL_WIDTH, 4.0 * TERMINAL_CELL_HEIGHT),
+            cell,
+        ));
+        app.tabs[0].panes.get_mut(pane).expect("pane").terminal = Some(backend);
+        let mut state = TerminalCanvasState::default();
+        let target = (pane, id);
+        let host = terminal_cell_point(1, 3);
+        let prompt = "host:~$";
+
+        stale_word_wait(&mut app, pane, "first prompt", |screen| {
+            screen == ["a", "b", "c", prompt]
+        });
+        // Control: with no output, a pause between the two double-clicks is fine.
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            "host"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            prompt
+        );
+
+        // Output scrolls the screen; the new prompt's word is at the old cells.
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            "host"
+        );
+        assert!(app.command_terminal(id, terminal_core::BackendCommand::Write(b"ls\r".to_vec())));
+        stale_word_wait(&mut app, pane, "prompt after ls", |screen| {
+            screen == ["c", "host:~$ ls", "out", prompt]
+        });
+        let starts_before = selection_starts(&app, id).len();
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            "host",
+            "a double-click after output selects the word now under the pointer"
+        );
+        assert_eq!(
+            selection_starts(&app, id)[starts_before..],
+            ["simple", "word"],
+            "the app must not ask for the line of a word output replaced"
+        );
+        // That word is now the remembered one: double-clicking it again
+        // without further output selects its line.
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            prompt
+        );
+
+        // Screen clear redraws the prompt at the same cells.
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            "host"
+        );
+        assert!(app.command_terminal(id, terminal_core::BackendCommand::Write(b"x\r".to_vec())));
+        stale_word_wait(&mut app, pane, "prompt after clear", |screen| {
+            screen == ["", "", "", prompt]
+        });
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            "host",
+            "a double-click after a screen clear selects the word"
+        );
+
+        // A resize keeps the prompt at the same cells but is a new layout.
+        assert!(app.command_terminal(
+            id,
+            terminal_core::BackendCommand::Resize(
+                terminal_core::Size::new(50.0 * TERMINAL_CELL_WIDTH, 4.0 * TERMINAL_CELL_HEIGHT),
+                cell,
+            ),
+        ));
+        assert_eq!(
+            stale_word_screen(stale_word_backend(&mut app, pane))[3],
+            prompt
+        );
+        assert_eq!(
+            stale_word_double_click(&mut app, &mut state, target, host),
+            "host",
+            "a double-click after a resize selects the word"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_word_in_the_backend_alone_is_not_promoted_after_output_or_resize() {
+        // The backend's own check, without the app's press classification:
+        // a `SelectWordThenLine` after output or a resize must select the
+        // word, even though the remembered range is at the same cells.
+        let (mut app, pane, id) = app_with_one_terminal("stale-word-backend");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut backend = terminal_core::TerminalBackend::new(
+            id,
+            tx,
+            terminal_core::BackendSettings {
+                shell: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "printf 'a\\nb\\nc\\nhost:~$ '; read l; printf 'out\\nhost:~$ '; sleep 30"
+                        .into(),
+                ],
+                working_directory: None,
+            },
+        )
+        .expect("local shell backend");
+        let cell = terminal_core::Size::new(TERMINAL_CELL_WIDTH, TERMINAL_CELL_HEIGHT);
+        let grid = |columns: f32| {
+            terminal_core::Size::new(columns * TERMINAL_CELL_WIDTH, 4.0 * TERMINAL_CELL_HEIGHT)
+        };
+        backend.process_command(terminal_core::BackendCommand::Resize(grid(40.0), cell));
+        app.tabs[0].panes.get_mut(pane).expect("pane").terminal = Some(backend);
+        let (x, y) = (1.4 * TERMINAL_CELL_WIDTH, 3.5 * TERMINAL_CELL_HEIGHT);
+        let repeat = |app: &mut App, first: bool| {
+            use terminal_core::BackendCommand::{SelectStart, SelectUpdate, SelectWordThenLine};
+            use terminal_core::SelectionType;
+            let backend = stale_word_backend(app, pane);
+            let commands = if first {
+                vec![SelectStart(SelectionType::Semantic, x, y)]
+            } else {
+                vec![
+                    SelectStart(SelectionType::Simple, x, y),
+                    SelectWordThenLine(x, y),
+                ]
+            };
+            for command in commands {
+                backend.process_command(command);
+                backend.process_command(SelectUpdate(x, y));
+            }
+            backend.selectable_content()
+        };
+        let prompt = "host:~$";
+        stale_word_wait(&mut app, pane, "first prompt", |screen| {
+            screen == ["a", "b", "c", prompt]
+        });
+        // Control: no output in between, the line.
+        assert_eq!(repeat(&mut app, true), "host");
+        assert_eq!(repeat(&mut app, false), prompt);
+
+        assert_eq!(repeat(&mut app, true), "host");
+        stale_word_backend(&mut app, pane)
+            .process_command(terminal_core::BackendCommand::Write(b"ls\r".to_vec()));
+        stale_word_wait(&mut app, pane, "prompt after ls", |screen| {
+            screen == ["c", "host:~$ ls", "out", prompt]
+        });
+        assert_eq!(repeat(&mut app, false), "host", "after output");
+        // The fallback word is remembered at the new content: its line.
+        assert_eq!(repeat(&mut app, false), prompt);
+
+        assert_eq!(repeat(&mut app, true), "host");
+        stale_word_backend(&mut app, pane)
+            .process_command(terminal_core::BackendCommand::Resize(grid(50.0), cell));
+        assert_eq!(repeat(&mut app, false), "host", "after a resize");
+    }
+
     #[test]
     fn sftp_file_lists_render_in_bounded_pages() {
         let files = FilesState::new();
@@ -15159,6 +16186,811 @@ mod tests {
                 keyboard::Modifiers::default(),
             ));
             assert!(app.open_menu.is_none() && app.dock_menu.is_none());
+        }
+    }
+
+    #[test]
+    fn win_alt_clipboard_chord_is_windows_only() {
+        use ShortcutPlatform::{Linux, MacOs, Windows};
+        use TerminalClipboardChord::{Copy, Paste};
+        use keyboard::Modifiers as M;
+        let c = keyboard::Key::Character("c".into());
+        let v = keyboard::Key::Character("v".into());
+        let chord = terminal_clipboard_chord;
+        // Windows: Alt(Option)+C/V is the two-key copy/paste.
+        assert_eq!(chord(&c, M::ALT, Windows), Some(Copy));
+        assert_eq!(chord(&v, M::ALT, Windows), Some(Paste));
+        // Existing chords stay on every platform.
+        assert_eq!(chord(&c, M::CTRL | M::SHIFT, Windows), Some(Copy));
+        assert_eq!(chord(&v, M::CTRL | M::SHIFT, Windows), Some(Paste));
+        assert_eq!(chord(&c, M::CTRL | M::SHIFT, Linux), Some(Copy));
+        assert_eq!(chord(&v, M::CTRL | M::SHIFT, Linux), Some(Paste));
+        assert_eq!(chord(&c, M::LOGO, MacOs), Some(Copy));
+        assert_eq!(chord(&v, M::LOGO, MacOs), Some(Paste));
+        // Ctrl+C stays the remote interrupt; Ctrl+V stays a PTY byte.
+        for platform in [Windows, Linux] {
+            assert_eq!(chord(&c, M::CTRL, platform), None);
+            assert_eq!(chord(&v, M::CTRL, platform), None);
+        }
+        // Physical Ctrl+Alt (Windows' AltGr substitute) keeps typing text.
+        assert_eq!(chord(&c, M::CTRL | M::ALT, Windows), None);
+        assert_eq!(chord(&v, M::CTRL | M::ALT, Windows), None);
+        // Other Alt combinations and other keys are not claimed.
+        assert_eq!(chord(&c, M::ALT | M::SHIFT, Windows), None);
+        assert_eq!(chord(&c, M::ALT | M::LOGO, Windows), None);
+        assert_eq!(
+            chord(&keyboard::Key::Character("x".into()), M::ALT, Windows),
+            None
+        );
+        // Linux and macOS keep Alt/Option+C/V for the remote program.
+        assert_eq!(chord(&c, M::ALT, Linux), None);
+        assert_eq!(chord(&v, M::ALT, Linux), None);
+        assert_eq!(chord(&c, M::ALT, MacOs), None);
+        assert_eq!(chord(&v, M::ALT, MacOs), None);
+    }
+
+    #[test]
+    fn win_alt_paste_routes_only_from_the_terminal_keyboard_path() {
+        let path = std::env::temp_dir().join(format!(
+            "inspirum-win-alt-paste-{}-nonexistent.json",
+            std::process::id()
+        ));
+        let alt_v = || {
+            pressed_key(
+                keyboard::Key::Character("v".into()),
+                keyboard::Modifiers::ALT,
+            )
+        };
+        let mut app = App::boot(path, None);
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        app.status = "before".into();
+        let _ = app.update(alt_v());
+        assert_eq!(
+            app.status, "Focus a connected terminal before pasting.",
+            "Windows Alt+V must take the guarded RequestPaste path"
+        );
+
+        // A dialog owns the keyboard: Alt+V must not request a paste.
+        app.status = "before".into();
+        app.dialog = Some(Dialog::About);
+        let _ = app.update(alt_v());
+        assert_eq!(app.status, "before", "dialog must block Alt+V paste");
+        app.dialog = None;
+
+        // Focused Find input owns the keyboard too.
+        app.find_focused = true;
+        let _ = app.update(alt_v());
+        assert_eq!(app.status, "before", "Find input must block Alt+V paste");
+        app.find_focused = false;
+
+        // The privacy curtain drops terminal keyboard input.
+        app.privacy_locked = true;
+        let _ = app.update(alt_v());
+        assert_eq!(app.status, "before", "privacy lock must block Alt+V paste");
+        app.privacy_locked = false;
+
+        // Off Windows, Alt+V is not a paste chord.
+        for platform in [ShortcutPlatform::Linux, ShortcutPlatform::MacOs] {
+            app.fake_shortcut_platform = Some(platform);
+            let _ = app.update(alt_v());
+            assert_eq!(app.status, "before", "{platform:?} must not claim Alt+V");
+        }
+    }
+
+    /// A clipboard chord as winit delivers it: committed text rides along,
+    /// which is what turns an unclaimed Alt+letter into Meta (ESC letter).
+    fn clipboard_chord_key(ch: &str, modifiers: keyboard::Modifiers) -> Message {
+        let key = keyboard::Key::Character(ch.into());
+        let code = if ch == "c" {
+            keyboard::key::Code::KeyC
+        } else {
+            keyboard::key::Code::KeyV
+        };
+        Message::Event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: Some(ch.into()),
+            repeat: false,
+        }))
+    }
+
+    /// One active pane whose terminal is a real local PTY (`sleep`), so
+    /// `focused_terminal_id` is Some and copy reads a real (empty) selection.
+    #[cfg(unix)]
+    fn app_with_live_local_terminal(label: &str) -> (App, u64) {
+        let path = std::env::temp_dir().join(format!(
+            "inspirum-{label}-{}-nonexistent.json",
+            std::process::id()
+        ));
+        let mut app = App::boot(path, None);
+        let profile = Session::default();
+        let mut pane = app.new_terminal_pane(profile.clone());
+        let id = pane.id;
+        pane.terminal = Some(
+            terminal_core::TerminalBackend::new_with_event_sink(
+                id,
+                terminal_core::BackendSettings {
+                    shell: "/bin/sh".into(),
+                    args: vec!["-c".into(), "sleep 30".into()],
+                    working_directory: None,
+                },
+                Arc::new(|_, _| {}),
+            )
+            .expect("local PTY for the clipboard chord test"),
+        );
+        app.tabs.push(Workspace::new(profile, pane));
+        assert_eq!(app.focused_terminal_id(), Some(id));
+        (app, id)
+    }
+
+    #[test]
+    fn runtime_event_routing_forwards_only_ignored_clipboard_chords() {
+        use keyboard::Modifiers as M;
+        let window = iced::window::Id::unique();
+        for (ch, modifiers) in [
+            ("c", M::ALT),
+            ("v", M::ALT),
+            ("c", M::CTRL | M::SHIFT),
+            ("v", M::CTRL | M::SHIFT),
+            ("c", M::LOGO),
+            ("v", M::LOGO),
+        ] {
+            let Message::Event(event) = clipboard_chord_key(ch, modifiers) else {
+                unreachable!("clipboard_chord_key builds a keyboard event");
+            };
+            assert!(
+                route_runtime_event(event.clone(), event::Status::Captured, window).is_none(),
+                "a {modifiers:?}+{ch} the focused text field captured must not reach update"
+            );
+            assert!(
+                matches!(
+                    route_runtime_event(event, event::Status::Ignored, window),
+                    Some(Message::Event(iced::Event::Keyboard(
+                        keyboard::Event::KeyPressed { .. }
+                    )))
+                ),
+                "an ignored {modifiers:?}+{ch} must reach the terminal keyboard path"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn win_alt_copy_and_paste_on_live_terminal_write_nothing_to_the_pty() {
+        let (mut app, id) = app_with_live_local_terminal("win-alt-live");
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        app.status = "before".into();
+        app.pty_write_log.clear();
+        let _ = app.update(clipboard_chord_key("c", keyboard::Modifiers::ALT));
+        assert_eq!(
+            app.status, "No terminal text is selected.",
+            "Windows Alt+C must run CopySelection on the focused terminal"
+        );
+        assert!(
+            app.pty_write_log.is_empty(),
+            "Windows Alt+C must not send Meta-c, log={:?}",
+            app.pty_write_log
+        );
+
+        app.status = "before".into();
+        let _ = app.update(clipboard_chord_key("v", keyboard::Modifiers::ALT));
+        assert_eq!(
+            app.status, "before",
+            "Windows Alt+V must start the guarded clipboard read, not report an error"
+        );
+        assert!(
+            app.pty_write_log.is_empty(),
+            "Windows Alt+V must not send Meta-v; paste bytes only follow ClipboardRead, log={:?}",
+            app.pty_write_log
+        );
+
+        // Linux keeps Alt+C/V as Meta for the remote program.
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Linux);
+        for ch in ["c", "v"] {
+            app.pty_write_log.clear();
+            let _ = app.update(clipboard_chord_key(ch, keyboard::Modifiers::ALT));
+            assert_eq!(
+                app.pty_write_log,
+                vec![(id, [b"\x1b".as_slice(), ch.as_bytes()].concat())],
+                "Linux Alt+{ch} must reach the PTY as ESC {ch}"
+            );
+        }
+        assert_eq!(app.status, "before", "Linux Alt+C must not copy");
+    }
+
+    #[test]
+    fn claimed_clipboard_chord_without_live_terminal_writes_nothing() {
+        let path = std::env::temp_dir().join(format!(
+            "inspirum-win-alt-no-terminal-{}-nonexistent.json",
+            std::process::id()
+        ));
+        let mut app = App::boot(path, None);
+        let profile = Session::default();
+        let pane = app.new_terminal_pane(profile.clone());
+        app.tabs.push(Workspace::new(profile, pane));
+        assert_eq!(app.focused_terminal_id(), None);
+        use keyboard::Modifiers as M;
+        for (platform, modifiers) in [
+            (ShortcutPlatform::Windows, M::ALT),
+            (ShortcutPlatform::Windows, M::CTRL | M::SHIFT),
+            (ShortcutPlatform::Linux, M::CTRL | M::SHIFT),
+        ] {
+            app.fake_shortcut_platform = Some(platform);
+            app.pty_write_log.clear();
+            let _ = app.update(clipboard_chord_key("c", modifiers));
+            assert!(
+                app.pty_write_log.is_empty(),
+                "{platform:?} {modifiers:?}+C is a copy chord and must not fall through \
+                 to the PTY, log={:?}",
+                app.pty_write_log
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sender_focus_keeps_win_alt_clipboard_chords_it_ignored() {
+        // iced's text_editor has no Alt+V binding and inserts only when the
+        // event carries text, so Sender can leave an Alt chord Ignored. It
+        // must still not copy from or paste into the terminal.
+        let (mut app, _id) = app_with_live_local_terminal("win-alt-sender");
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        app.sender_focused = true;
+        app.status = "before".into();
+        app.pty_write_log.clear();
+        let _ = app.update(pressed_key(
+            keyboard::Key::Character("c".into()),
+            keyboard::Modifiers::ALT,
+        ));
+        assert_eq!(app.status, "before", "Sender focus must block Alt+C copy");
+        assert!(app.sender_focused, "Alt+C must not take focus from Sender");
+
+        // No live terminal: a paste attempt would report it in the status.
+        let path = std::env::temp_dir().join(format!(
+            "inspirum-win-alt-sender-paste-{}-nonexistent.json",
+            std::process::id()
+        ));
+        let mut app = App::boot(path, None);
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        app.sender_focused = true;
+        app.status = "before".into();
+        let _ = app.update(pressed_key(
+            keyboard::Key::Character("v".into()),
+            keyboard::Modifiers::ALT,
+        ));
+        assert_eq!(app.status, "before", "Sender focus must block Alt+V paste");
+        assert!(app.pty_write_log.is_empty(), "log={:?}", app.pty_write_log);
+    }
+
+    /// Textless key as the runtime delivers it while a text field has focus
+    /// and leaves the key Ignored, routed through `route_runtime_event`.
+    #[cfg(unix)]
+    fn ignored_textless_chord(ch: &str, modifiers: keyboard::Modifiers) -> Message {
+        let Message::Event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key,
+            location,
+            modifiers,
+            repeat,
+            ..
+        })) = clipboard_chord_key(ch, modifiers)
+        else {
+            unreachable!("clipboard_chord_key builds a keyboard event");
+        };
+        let event = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key,
+            location,
+            modifiers,
+            text: None,
+            repeat,
+        });
+        route_runtime_event(event, event::Status::Ignored, iced::window::Id::unique())
+            .expect("an ignored clipboard chord reaches update")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_editor_keeps_win_alt_clipboard_chords_it_ignored() {
+        let (mut app, id) = app_with_live_local_terminal("win-alt-remote-editor");
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        // Control: with no editor the same routed Alt+V starts a clipboard
+        // read for the focused terminal, so the log can see one.
+        let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+        assert_eq!(app.clipboard_read_log, vec![id]);
+
+        let session_key = session_profile_key(&app.tabs[app.active].profile);
+        let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+            "/etc/motd",
+            "remote text\n",
+        ))));
+        app.remote_editor = Some(RemoteEditorState {
+            id: 1,
+            session: app.tabs[app.active].profile.clone(),
+            session_key,
+            remote: "/etc/motd".into(),
+            handle,
+            content: text_editor::Content::with_text("remote text\n"),
+            saving: false,
+            dirty: false,
+            conflict: false,
+            discard_confirm: false,
+            error: None,
+        });
+        assert!(app.active_editor_is_visible());
+        // The editor owns the keyboard because the user clicked into it,
+        // not because a draft exists; the terminal pane stays the tab's
+        // last active pane.
+        let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+        click_remote_editor(&mut app);
+        assert_eq!(app.focused_terminal_id(), Some(id));
+        app.clipboard_read_log.clear();
+        app.pty_write_log.clear();
+        app.status = "before".into();
+        for ch in ["v", "c"] {
+            let _ = app.update(ignored_textless_chord(ch, keyboard::Modifiers::ALT));
+        }
+        assert!(
+            app.clipboard_read_log.is_empty(),
+            "Alt+V the remote editor ignored must not read the clipboard for the terminal"
+        );
+        assert!(app.pty_write_log.is_empty(), "log={:?}", app.pty_write_log);
+        assert_eq!(
+            app.status, "before",
+            "Alt+C must not copy the terminal selection"
+        );
+        let editor = app.remote_editor.as_ref().expect("editor stays open");
+        assert_eq!(editor.content.text(), "remote text\n");
+        assert!(!editor.dirty);
+    }
+
+    /// Session A keeps a remote-file draft open while session B's terminal
+    /// has focus. A's hidden editor does not own B's keyboard: every
+    /// platform's clipboard chord must act on B, and only A stays guarded.
+    #[cfg(unix)]
+    #[test]
+    fn remote_editor_of_other_session_leaves_clipboard_chords_to_focused_terminal() {
+        let (mut app, id_a) = app_with_live_local_terminal("remote-editor-other-session");
+        let profile_b = Session {
+            name: "session-b".into(),
+            ..Session::default()
+        };
+        let mut pane_b = app.new_terminal_pane(profile_b.clone());
+        let id_b = pane_b.id;
+        pane_b.terminal = Some(
+            terminal_core::TerminalBackend::new_with_event_sink(
+                id_b,
+                terminal_core::BackendSettings {
+                    shell: "/bin/sh".into(),
+                    args: vec!["-c".into(), "sleep 30".into()],
+                    working_directory: None,
+                },
+                Arc::new(|_, _| {}),
+            )
+            .expect("local PTY for session B"),
+        );
+        app.tabs.push(Workspace::new(profile_b, pane_b));
+        let _ = app.update(Message::SelectTab(0));
+        assert_eq!(app.focused_terminal_id(), Some(id_a));
+
+        let session_key_a = session_profile_key(&app.tabs[0].profile);
+        let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+            "/etc/motd",
+            "remote text\n",
+        ))));
+        app.remote_editor = Some(RemoteEditorState {
+            id: 1,
+            session: app.tabs[0].profile.clone(),
+            session_key: session_key_a.clone(),
+            remote: "/etc/motd".into(),
+            handle,
+            content: text_editor::Content::with_text("draft in A\n"),
+            saving: false,
+            dirty: true,
+            conflict: false,
+            discard_confirm: false,
+            error: None,
+        });
+        assert!(app.active_editor_is_visible());
+        let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+        click_remote_editor(&mut app);
+
+        let _ = app.update(Message::SelectTab(1));
+        assert_eq!(app.focused_terminal_id(), Some(id_b));
+        assert!(!app.active_editor_is_visible());
+
+        use keyboard::Modifiers as M;
+        for (platform, modifiers) in [
+            (ShortcutPlatform::Windows, M::ALT),
+            (ShortcutPlatform::Windows, M::CTRL | M::SHIFT),
+            (ShortcutPlatform::Linux, M::CTRL | M::SHIFT),
+            (ShortcutPlatform::MacOs, M::LOGO),
+        ] {
+            app.fake_shortcut_platform = Some(platform);
+            app.clipboard_read_log.clear();
+            app.pty_write_log.clear();
+            let _ = app.update(ignored_textless_chord("v", modifiers));
+            assert_eq!(
+                app.clipboard_read_log,
+                vec![id_b],
+                "{platform:?} {modifiers:?}+V in B must read the clipboard once for B"
+            );
+            assert!(app.pty_write_log.is_empty(), "log={:?}", app.pty_write_log);
+            app.status = "before".into();
+            let _ = app.update(ignored_textless_chord("c", modifiers));
+            assert_eq!(
+                app.status, "No terminal text is selected.",
+                "{platform:?} {modifiers:?}+C in B must reach B's copy"
+            );
+        }
+
+        // Back in A the tab switch rebuilt the editor widget without focus,
+        // so A's terminal owns Alt+V until the editor is clicked again.
+        let _ = app.update(Message::SelectTab(0));
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        app.clipboard_read_log.clear();
+        let _ = app.update(ignored_textless_chord("v", M::ALT));
+        assert_eq!(app.clipboard_read_log, vec![id_a]);
+        click_remote_editor(&mut app);
+        app.clipboard_read_log.clear();
+        let _ = app.update(ignored_textless_chord("v", M::ALT));
+        assert!(app.clipboard_read_log.is_empty());
+        assert!(app.pty_write_log.is_empty(), "log={:?}", app.pty_write_log);
+
+        let editor = app.remote_editor.as_ref().expect("A's draft stays open");
+        assert_eq!(editor.session_key, session_key_a);
+        assert_eq!(editor.content.text(), "draft in A\n");
+        assert!(editor.dirty);
+    }
+
+    /// A left click inside the remote editor as the widget publishes it:
+    /// `text_editor` takes focus and emits `Action::Click`.
+    #[cfg(unix)]
+    fn click_remote_editor(app: &mut App) {
+        assert!(
+            app.docks.is_visible(dock::Panel::Filer),
+            "the remote editor is only clickable inside a visible Filer"
+        );
+        let _ = app.update(Message::RemoteEditorAction(text_editor::Action::Click(
+            iced::Point::ORIGIN,
+        )));
+    }
+
+    /// A left click on the active tab's focused terminal pane, as the
+    /// terminal canvas publishes it.
+    #[cfg(unix)]
+    fn click_active_terminal(app: &mut App, id: u64) {
+        let pane = app.tabs[app.active].focus;
+        let _ = app.update(Message::TerminalSelectStart(pane, id, 4.0, 4.0));
+    }
+
+    /// Escape unfocuses `text_editor` without capturing the key, so it
+    /// reaches `update` as an Ignored event; the editor no longer owns the
+    /// keyboard and Alt+V acts on the terminal again.
+    #[cfg(unix)]
+    #[test]
+    fn ignored_escape_releases_remote_editor_clipboard_chords() {
+        let (mut app, id) = app_with_live_local_terminal("remote-editor-escape");
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        let session_key = session_profile_key(&app.tabs[app.active].profile);
+        let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+            "/etc/motd",
+            "remote text\n",
+        ))));
+        app.remote_editor = Some(RemoteEditorState {
+            id: 1,
+            session: app.tabs[app.active].profile.clone(),
+            session_key,
+            remote: "/etc/motd".into(),
+            handle,
+            content: text_editor::Content::with_text("draft\n"),
+            saving: false,
+            dirty: true,
+            conflict: false,
+            discard_confirm: false,
+            error: None,
+        });
+        let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+        click_remote_editor(&mut app);
+        let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+        assert!(app.clipboard_read_log.is_empty());
+
+        let escape = route_runtime_event(
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }),
+            event::Status::Ignored,
+            iced::window::Id::unique(),
+        )
+        .expect("an ignored Escape reaches update");
+        let _ = app.update(escape);
+        let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+        assert_eq!(app.clipboard_read_log, vec![id]);
+        let editor = app.remote_editor.as_ref().expect("draft stays open");
+        assert_eq!(editor.content.text(), "draft\n");
+    }
+
+    /// A left click elsewhere (a Filer button, the menu bar) unfocuses the
+    /// editor without publishing an editor action; the post-click probe
+    /// result is what hands Alt+V back to the terminal.
+    #[cfg(unix)]
+    #[test]
+    fn remote_editor_focus_probe_result_decides_clipboard_chord_owner() {
+        let (mut app, id) = app_with_live_local_terminal("remote-editor-probe");
+        app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+        let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+        let session_key = session_profile_key(&app.tabs[app.active].profile);
+        let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+            "/etc/motd",
+            "remote text\n",
+        ))));
+        app.remote_editor = Some(RemoteEditorState {
+            id: 1,
+            session: app.tabs[app.active].profile.clone(),
+            session_key,
+            remote: "/etc/motd".into(),
+            handle,
+            content: text_editor::Content::with_text("draft\n"),
+            saving: false,
+            dirty: true,
+            conflict: false,
+            discard_confirm: false,
+            error: None,
+        });
+        click_remote_editor(&mut app);
+        let _ = app.update(Message::RemoteEditorFocusSynced(true));
+        let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+        assert!(
+            app.clipboard_read_log.is_empty(),
+            "probe confirms editor focus"
+        );
+
+        let _ = app.update(Message::RemoteEditorFocusSynced(false));
+        let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+        assert_eq!(app.clipboard_read_log, vec![id], "probe reports focus lost");
+        assert_eq!(
+            app.remote_editor.as_ref().map(|e| e.content.text()),
+            Some("draft\n".to_owned())
+        );
+    }
+
+    /// Same session: a textless clipboard chord the focused remote editor
+    /// ignored starts no read, but after a click on that session's terminal
+    /// every platform's chord acts on the terminal again, with the draft
+    /// untouched, whether the Filer stays visible or was closed (DockClose
+    /// keeps the draft). Clicking back into the editor re-owns the keyboard.
+    #[cfg(unix)]
+    #[test]
+    fn terminal_click_takes_clipboard_chords_back_from_same_session_remote_editor() {
+        use keyboard::Modifiers as M;
+        let chords = [
+            (ShortcutPlatform::Windows, M::ALT),
+            (ShortcutPlatform::Windows, M::CTRL | M::SHIFT),
+            (ShortcutPlatform::Linux, M::CTRL | M::SHIFT),
+            (ShortcutPlatform::MacOs, M::LOGO),
+        ];
+        for close_filer in [false, true] {
+            let (mut app, id) = app_with_live_local_terminal(&format!(
+                "remote-editor-terminal-click-{close_filer}"
+            ));
+            let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+            assert!(app.docks.is_visible(dock::Panel::Filer));
+            let session_key = session_profile_key(&app.tabs[app.active].profile);
+            let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+                "/etc/motd",
+                "remote text\n",
+            ))));
+            app.remote_editor = Some(RemoteEditorState {
+                id: 1,
+                session: app.tabs[app.active].profile.clone(),
+                session_key: session_key.clone(),
+                remote: "/etc/motd".into(),
+                handle,
+                content: text_editor::Content::with_text("draft in A\n"),
+                saving: false,
+                dirty: true,
+                conflict: false,
+                discard_confirm: false,
+                error: None,
+            });
+            click_remote_editor(&mut app);
+            assert_eq!(app.focused_terminal_id(), Some(id));
+
+            // Control: the focused editor keeps every textless chord.
+            for (platform, modifiers) in chords {
+                app.fake_shortcut_platform = Some(platform);
+                app.clipboard_read_log.clear();
+                app.status = "before".into();
+                let _ = app.update(ignored_textless_chord("v", modifiers));
+                let _ = app.update(ignored_textless_chord("c", modifiers));
+                assert!(
+                    app.clipboard_read_log.is_empty(),
+                    "close_filer={close_filer} {platform:?} {modifiers:?}: focused editor owns V"
+                );
+                assert_eq!(app.status, "before", "{platform:?} {modifiers:?}: C");
+            }
+
+            if close_filer {
+                let _ = app.update(Message::DockClose(dock::Panel::Filer));
+                assert!(!app.docks.is_visible(dock::Panel::Filer));
+                assert!(app.remote_editor.is_some(), "DockClose keeps the draft");
+            }
+            click_active_terminal(&mut app, id);
+
+            for (platform, modifiers) in chords {
+                app.fake_shortcut_platform = Some(platform);
+                app.clipboard_read_log.clear();
+                app.pty_write_log.clear();
+                let _ = app.update(ignored_textless_chord("v", modifiers));
+                assert_eq!(
+                    app.clipboard_read_log,
+                    vec![id],
+                    "close_filer={close_filer} {platform:?} {modifiers:?}+V after a terminal \
+                     click must read the clipboard once for A"
+                );
+                assert!(app.pty_write_log.is_empty(), "log={:?}", app.pty_write_log);
+                app.status = "before".into();
+                let _ = app.update(ignored_textless_chord("c", modifiers));
+                assert_eq!(
+                    app.status, "No terminal text is selected.",
+                    "close_filer={close_filer} {platform:?} {modifiers:?}+C must reach A's copy"
+                );
+            }
+
+            // Clicking back into the editor (reopening the Filer first when
+            // it was closed) hands the chords back to it.
+            if close_filer {
+                let _ = app.update(Message::DockToggle(dock::Panel::Filer));
+            }
+            click_remote_editor(&mut app);
+            app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+            app.clipboard_read_log.clear();
+            let _ = app.update(ignored_textless_chord("v", M::ALT));
+            assert!(
+                app.clipboard_read_log.is_empty(),
+                "close_filer={close_filer}: editor clicked again owns Alt+V"
+            );
+
+            let editor = app.remote_editor.as_ref().expect("draft stays open");
+            assert_eq!(editor.session_key, session_key);
+            assert_eq!(editor.content.text(), "draft in A\n");
+            assert!(editor.dirty);
+        }
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab as the runtime delivers it when the
+    /// focused remote editor leaves the key Ignored.
+    #[cfg(unix)]
+    fn ignored_tab_cycle_key(shift: bool) -> Message {
+        let modifiers = if shift {
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT
+        } else {
+            keyboard::Modifiers::CTRL
+        };
+        let event = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        });
+        route_runtime_event(event, event::Status::Ignored, iced::window::Id::unique())
+            .expect("an ignored Ctrl+Tab reaches update")
+    }
+
+    /// With one tab, Ctrl+Tab and Ctrl+Shift+Tab resolve to the current
+    /// tab: nothing is rebuilt, the editor keeps widget focus and no click
+    /// probe runs, so it must keep owning Windows Alt+V. Only a real click
+    /// on the terminal hands the chord back, reading once for A.
+    #[cfg(unix)]
+    #[test]
+    fn one_tab_cycle_keeps_remote_editor_clipboard_focus() {
+        for shift in [false, true] {
+            let (mut app, id) =
+                app_with_live_local_terminal(&format!("remote-editor-one-tab-cycle-{shift}"));
+            app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+            let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+            let session_key = session_profile_key(&app.tabs[app.active].profile);
+            let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+                "/etc/motd",
+                "remote text\n",
+            ))));
+            app.remote_editor = Some(RemoteEditorState {
+                id: 1,
+                session: app.tabs[app.active].profile.clone(),
+                session_key,
+                remote: "/etc/motd".into(),
+                handle,
+                content: text_editor::Content::with_text("draft in A\n"),
+                saving: false,
+                dirty: true,
+                conflict: false,
+                discard_confirm: false,
+                error: None,
+            });
+            click_remote_editor(&mut app);
+            assert_eq!(app.tabs.len(), 1);
+
+            let _ = app.update(ignored_tab_cycle_key(shift));
+            assert_eq!(app.active, 0, "shift={shift}: one tab stays active");
+            assert!(app.docks.is_visible(dock::Panel::Filer));
+            app.clipboard_read_log.clear();
+            app.pty_write_log.clear();
+            let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+            assert!(
+                app.clipboard_read_log.is_empty(),
+                "shift={shift}: no-op tab cycle must leave Alt+V with the focused editor"
+            );
+            assert!(app.pty_write_log.is_empty(), "log={:?}", app.pty_write_log);
+
+            click_active_terminal(&mut app, id);
+            let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+            assert_eq!(
+                app.clipboard_read_log,
+                vec![id],
+                "shift={shift}: after a terminal click Alt+V reads once for A"
+            );
+            let editor = app.remote_editor.as_ref().expect("draft stays open");
+            assert_eq!(editor.content.text(), "draft in A\n");
+            assert!(editor.dirty);
+        }
+    }
+
+    /// Selecting the already-active tab, or an index past the end, switches
+    /// nothing, so the focused remote editor keeps Windows Alt+V.
+    #[cfg(unix)]
+    #[test]
+    fn same_or_invalid_tab_select_keeps_remote_editor_clipboard_focus() {
+        for index in [0, 7] {
+            let (mut app, id) =
+                app_with_live_local_terminal(&format!("remote-editor-noop-select-{index}"));
+            app.fake_shortcut_platform = Some(ShortcutPlatform::Windows);
+            let _ = app.update(Message::DockActivate(dock::Panel::Filer));
+            let session_key = session_profile_key(&app.tabs[app.active].profile);
+            let handle = RemoteEditHandle(Arc::new(Mutex::new(remote_edit::RemoteEdit::for_test(
+                "/etc/motd",
+                "remote text\n",
+            ))));
+            app.remote_editor = Some(RemoteEditorState {
+                id: 1,
+                session: app.tabs[app.active].profile.clone(),
+                session_key,
+                remote: "/etc/motd".into(),
+                handle,
+                content: text_editor::Content::with_text("draft in A\n"),
+                saving: false,
+                dirty: true,
+                conflict: false,
+                discard_confirm: false,
+                error: None,
+            });
+            click_remote_editor(&mut app);
+
+            let _ = app.update(Message::SelectTab(index));
+            assert_eq!(app.active, 0);
+            app.clipboard_read_log.clear();
+            let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+            assert!(
+                app.clipboard_read_log.is_empty(),
+                "SelectTab({index}) switched nothing; the editor keeps Alt+V"
+            );
+
+            click_active_terminal(&mut app, id);
+            let _ = app.update(ignored_textless_chord("v", keyboard::Modifiers::ALT));
+            assert_eq!(app.clipboard_read_log, vec![id]);
         }
     }
 
