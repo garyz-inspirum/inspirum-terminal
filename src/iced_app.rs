@@ -5983,10 +5983,12 @@ impl App {
 
     fn activate_tab(&mut self, index: usize) {
         self.sender_focused = false;
-        // The editor is rebuilt for the new tab without widget focus.
-        self.remote_editor_focused = false;
         if index < self.tabs.len() {
             if self.active != index {
+                // The editor is rebuilt for the new tab without widget
+                // focus. A same-index or invalid select switches nothing,
+                // so a focused editor keeps its focus.
+                self.remote_editor_focused = false;
                 self.close_find_strip();
                 self.tools.sync.set_armed(false);
             }
