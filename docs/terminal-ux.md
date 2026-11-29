@@ -37,8 +37,13 @@ but anything printed by the remote program can appear in a screen snapshot.
 
 ## Keyboard-only flows
 
-- Copy: Command-C on macOS; Ctrl-Shift-C on Windows/Linux.
-- Paste: Command-V on macOS; Ctrl-Shift-V on Windows/Linux.
+- Copy: Command-C on macOS; Ctrl-Shift-C on Windows/Linux; also Alt-C on Windows.
+- Paste: Command-V on macOS; Ctrl-Shift-V on Windows/Linux; also Alt-V on Windows.
+- The Windows Alt-C/Alt-V chords act on the active terminal only. Focused dialogs, text
+  fields (Find, Sender) and the privacy curtain keep the keys, Alt-V uses the same guarded
+  paste (multiline confirmation, NUL block) as every other paste, and Ctrl-Alt (AltGr) is
+  not claimed. Ctrl-C still sends the interrupt. On Linux and macOS Alt/Option-C/V still
+  reach the remote program.
 - Search: Ctrl/Cmd-Shift-F.
 - Confirmation: Enter sends; Escape cancels.
 

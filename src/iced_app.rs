@@ -219,8 +219,9 @@ enum TerminalClipboardChord {
 }
 
 /// Terminal copy/paste chords for the active terminal. Cmd+C/V on macOS,
-/// Ctrl+Shift+C/V elsewhere. Plain Ctrl+C/V is never claimed: it stays the
-/// remote interrupt / literal-next byte.
+/// Ctrl+Shift+C/V elsewhere, plus plain Alt+C/V on Windows. Plain Ctrl+C/V
+/// is never claimed: it stays the remote interrupt / literal-next byte.
+/// Ctrl+Alt is excluded because Windows reports AltGr that way.
 fn terminal_clipboard_chord(
     key: &keyboard::Key,
     modifiers: keyboard::Modifiers,
@@ -232,10 +233,18 @@ fn terminal_clipboard_chord(
         _ => return None,
     };
     let claimed = match platform {
-        ShortcutPlatform::MacOs => modifiers.macos_command(),
-        ShortcutPlatform::Windows | ShortcutPlatform::Linux => {
-            modifiers.control() && modifiers.shift()
+        // `logo()`, not `macos_command()`: the latter is false off macOS
+        // and the platform here is a value so tests can pick it.
+        ShortcutPlatform::MacOs => modifiers.logo(),
+        ShortcutPlatform::Windows | ShortcutPlatform::Linux
+            if modifiers.control() && modifiers.shift() =>
+        {
+            true
         }
+        ShortcutPlatform::Windows => {
+            modifiers.alt() && !modifiers.control() && !modifiers.shift() && !modifiers.logo()
+        }
+        ShortcutPlatform::Linux => false,
     };
     claimed.then_some(chord)
 }
@@ -15292,6 +15301,12 @@ mod tests {
         let _ = app.update(alt_v());
         assert_eq!(app.status, "before", "Find input must block Alt+V paste");
         app.find_focused = false;
+
+        // The privacy curtain drops terminal keyboard input.
+        app.privacy_locked = true;
+        let _ = app.update(alt_v());
+        assert_eq!(app.status, "before", "privacy lock must block Alt+V paste");
+        app.privacy_locked = false;
 
         // Off Windows, Alt+V is not a paste chord.
         for platform in [ShortcutPlatform::Linux, ShortcutPlatform::MacOs] {
