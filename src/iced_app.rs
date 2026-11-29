@@ -16388,6 +16388,7 @@ mod tests {
 
     /// Textless key as the runtime delivers it while a text field has focus
     /// and leaves the key Ignored, routed through `route_runtime_event`.
+    #[cfg(unix)]
     fn ignored_textless_chord(ch: &str, modifiers: keyboard::Modifiers) -> Message {
         let Message::Event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key,

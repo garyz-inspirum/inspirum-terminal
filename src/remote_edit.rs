@@ -60,7 +60,8 @@ impl RemoteEdit {
     }
 
     /// An already-downloaded edit of `text`, for app tests with no SFTP.
-    #[cfg(test)]
+    /// Only the unix-gated remote-editor app tests use it.
+    #[cfg(all(test, unix))]
     pub(crate) fn for_test(remote: &str, text: &str) -> Self {
         let temp_dir = private_temp_dir().expect("private temp dir");
         let working_path = temp_dir.path().join("working.txt");
