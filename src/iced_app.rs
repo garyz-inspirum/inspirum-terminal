@@ -4909,6 +4909,10 @@ struct App {
     /// `process_command` never fires. Must not change write behaviour.
     #[cfg(test)]
     pty_write_log: Vec<(u64, Vec<u8>)>,
+    /// Observation only, like `pty_write_log`: `Debug` of every non-write
+    /// backend command (selection, scroll, mouse report) per terminal id.
+    #[cfg(test)]
+    backend_command_log: Vec<(u64, String)>,
     /// Replaces the focused pane's terminal mode reads; see `FakeFocusedModes`.
     #[cfg(test)]
     fake_focused_modes: Option<FakeFocusedModes>,
@@ -5139,6 +5143,8 @@ impl App {
             remote_editor_open_generation: 0,
             #[cfg(test)]
             pty_write_log: Vec::new(),
+            #[cfg(test)]
+            backend_command_log: Vec::new(),
             #[cfg(test)]
             fake_focused_modes: None,
             local_file_sort: FileSortColumn::Name,
@@ -5673,6 +5679,8 @@ impl App {
         #[cfg(test)]
         if let terminal_core::BackendCommand::Write(bytes) = &command {
             self.pty_write_log.push((id, bytes.clone()));
+        } else {
+            self.backend_command_log.push((id, format!("{command:?}")));
         }
         // Enforce the mode at the single PTY write boundary, including
         // synchronized input, delayed clipboard callbacks and tool commands.
@@ -15067,6 +15075,122 @@ mod tests {
         *app.tabs[1].panes.get_mut(focus_before).unwrap() = replacement;
         assert!(!app.active_pane_matches(focus_before, next_id));
         assert!(app.active_pane_matches(focus_before, new_id));
+    }
+
+    fn app_with_one_terminal(tag: &str) -> (App, pane_grid::Pane, u64) {
+        let path = std::env::temp_dir().join(format!(
+            "inspirum-iced-{tag}-{}-nonexistent.json",
+            std::process::id()
+        ));
+        let mut app = App::boot(path, None);
+        let profile = Session {
+            name: "test".into(),
+            host: "example.invalid".into(),
+            ..Session::default()
+        };
+        let pane = app.new_terminal_pane(profile.clone());
+        let id = pane.id;
+        app.tabs.push(Workspace::new(profile, pane));
+        app.active = 0;
+        let pane_id = *app.tabs[0].panes.iter().next().unwrap().0;
+        (app, pane_id, id)
+    }
+
+    /// Feed mouse events through the real `TerminalCanvas` handler at
+    /// canvas-local points, then every message it publishes into
+    /// `App::update`, exactly as Iced would deliver them.
+    fn drive_terminal_canvas(
+        app: &mut App,
+        state: &mut TerminalCanvasState,
+        target: (pane_grid::Pane, u64),
+        mode: terminal_core::TerminalMode,
+        events: &[(mouse::Event, iced::Point)],
+    ) {
+        use iced::widget::canvas::Program;
+        let snapshot = terminal_core::DisplaySnapshot {
+            rows: 24,
+            columns: 80,
+            background: [0, 0, 0],
+            row_ranges: vec![(0, 0); 24],
+            cells: Vec::new(),
+        };
+        let canvas = TerminalCanvas {
+            focused: true,
+            remote_key_mode: false,
+            pane: target.0,
+            id: target.1,
+            generation: 0,
+            terminal_mode: mode,
+            snapshot: &snapshot,
+            appearance: crate::appearance::TerminalAppearance::default(),
+        };
+        let bounds = iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(800.0, 400.0));
+        for (event, point) in events {
+            let cursor = mouse::Cursor::Available(*point);
+            let action = canvas.update(state, &iced::Event::Mouse(*event), bounds, cursor);
+            if let Some((Some(message), _, _)) = action.map(canvas::Action::into_inner) {
+                let _ = app.update(message);
+            }
+        }
+    }
+
+    fn left_click(point: iced::Point) -> [(mouse::Event, iced::Point); 2] {
+        [
+            (mouse::Event::ButtonPressed(mouse::Button::Left), point),
+            (mouse::Event::ButtonReleased(mouse::Button::Left), point),
+        ]
+    }
+
+    /// Canvas-local point inside terminal cell (`column`, `row`).
+    fn terminal_cell_point(column: usize, row: usize) -> iced::Point {
+        iced::Point::new(
+            TERMINAL_TEXT_INSET.x + (column as f32 + 0.4) * TERMINAL_CELL_WIDTH,
+            TERMINAL_TEXT_INSET.y + (row as f32 + 0.5) * TERMINAL_CELL_HEIGHT,
+        )
+    }
+
+    /// Selection starts that reached the backend boundary for `id`:
+    /// "simple" (plain press), "word" (double-click) or "word-then-line"
+    /// (repeated double-click; the backend promotes it to the line only
+    /// when it lands on the word the previous double-click selected).
+    fn selection_starts(app: &App, id: u64) -> Vec<&'static str> {
+        app.backend_command_log
+            .iter()
+            .filter(|(target, _)| *target == id)
+            .filter_map(|(_, command)| {
+                if command.starts_with("SelectStart(Simple") {
+                    Some("simple")
+                } else if command.starts_with("SelectStart(Semantic") {
+                    Some("word")
+                } else if command.starts_with("SelectWordThenLine") {
+                    Some("word-then-line")
+                } else if command.starts_with("SelectStart") {
+                    Some("other")
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn double_click_selects_word_and_repeated_double_click_requests_its_line() {
+        let (mut app, pane, id) = app_with_one_terminal("word-line");
+        let mut state = TerminalCanvasState::default();
+        let word = terminal_cell_point(5, 1);
+        for _ in 0..4 {
+            drive_terminal_canvas(
+                &mut app,
+                &mut state,
+                (pane, id),
+                terminal_core::TerminalMode::empty(),
+                &left_click(word),
+            );
+        }
+        assert_eq!(
+            selection_starts(&app, id),
+            ["simple", "word", "simple", "word-then-line"]
+        );
     }
 
     #[test]
