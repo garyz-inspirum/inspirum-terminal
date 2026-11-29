@@ -8982,15 +8982,18 @@ impl App {
                 // Keys a focused widget Captured never get here
                 // (`route_runtime_event` forwards Ignored keys only), and
                 // menus, dialogs, Find and the privacy curtain returned above.
-                // Sender does not return above: its text_editor captures the
-                // chords it binds or types, but it has no Alt+V binding and
-                // ignores a key without text, so a chord can arrive here
-                // while Sender has focus. Drop it rather than act on the
-                // terminal. A claimed chord never falls through to PTY bytes.
-                // Paste still goes through RequestPaste and its
-                // multiline/NUL guard.
+                // Sender and the remote file editor do not return above:
+                // their text_editors capture the chords they bind or type,
+                // but have no Alt+V binding and ignore a key without text, so
+                // a chord can arrive here while either owns the keyboard. The
+                // open remote editor owns it as for IME text and Find (see
+                // `TerminalImeCommit`, `find_chord_route`). Drop the chord
+                // rather than act on the terminal. A claimed chord never falls
+                // through to PTY bytes. Paste still goes through RequestPaste
+                // and its multiline/NUL guard.
+                let keyboard_owned = self.sender_focused || self.remote_editor.is_some();
                 match terminal_clipboard_chord(&key, modifiers, self.shortcut_platform()) {
-                    Some(_) if self.sender_focused => return Task::none(),
+                    Some(_) if keyboard_owned => return Task::none(),
                     Some(TerminalClipboardChord::Copy) => {
                         if let Some(id) = self.focused_terminal_id() {
                             return self.update(Message::CopySelection(id));
